@@ -106,7 +106,7 @@ worker has no `--tries`.
   "edge_secrets": 1,
   "now": "2026-12-01T21:17:40+00:00",
   "package": "brewless-laravel",
-  "package_version": "0.2.0",
+  "package_version": "0.2.1",
   "framework": "laravel-rust",
   "framework_version": "0.1.2"
 }
@@ -116,7 +116,8 @@ worker has no `--tries`.
   runs (the framework writes a console command as `app <command>`; the `app ` is dropped).
   `failed` (the first twenty) and `jobs_failed` come from the table `queue:failed` prints,
   `jobs_waiting` from the framework's own count of the default queue (waiting, delayed and
-  being worked; 0 when the connection cannot say).
+  being worked; 0 when the connection cannot say). A queue at Scaleway Queues refuses to be
+  counted, so it is not asked and `jobs_waiting` is 0 there.
 - The heartbeats are when `schedule:run` last ran and when the queue was last looked at, on
   this container: a small file in `storage/framework`, never the database.
 - `signed_jobs` is always `false`: see "How it differs". While the default queue connection is

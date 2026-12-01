@@ -45,7 +45,13 @@ pub fn default_driver(config: &Config) -> &str {
 pub async fn waiting() -> Option<u64> {
     let config = laravel::config();
     let connection = config.queue.default.clone();
-    let queue = config.queue.connections.get(&connection)?.queue().to_owned();
+    let settings = config.queue.connections.get(&connection)?;
+
+    if !can_count(settings) {
+        return None;
+    }
+
+    let queue = settings.queue().to_owned();
 
     match laravel::queue::manager().sizes(&connection, &queue).await {
         Ok(sizes) => sizes.map(|sizes| sizes.total()),
@@ -54,6 +60,28 @@ pub async fn waiting() -> Option<u64> {
             None
         }
     }
+}
+
+/// Can the connection be asked how many jobs it holds? A queue at Scaleway Queues cannot: it
+/// refuses the question (`InvalidQueryParameter`, seen live on 1 December 2026), and every
+/// `/_ops/status` would write that refusal to the application's log as an error. A queue at AWS
+/// itself, which has no endpoint of its own or one at `amazonaws.com`, answers it.
+#[must_use]
+pub fn can_count(settings: &ConnectionConfig) -> bool {
+    let ConnectionConfig::Sqs(sqs) = settings else {
+        return true;
+    };
+
+    sqs.endpoint
+        .as_deref()
+        .is_none_or(|endpoint| !host_of(endpoint).ends_with(".scaleway.com"))
+}
+
+/// The host of an address: what stands between `://` and the next `/` or `:`.
+fn host_of(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+
+    rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase()
 }
 
 /// Is there a job to run now? Only the database queue is asked: it answers from the table the
@@ -118,6 +146,23 @@ mod tests {
         assert_eq!(sqs.region.as_deref(), Some("fr-par"));
         assert_eq!(sqs.prefix, "https://sqs.mnq.fr-par.scaleway.com/project-1");
         assert_eq!(sqs.queue, "acme-shop-test");
+    }
+
+    #[test]
+    fn a_queue_at_scaleway_is_not_asked_how_many_jobs_it_holds() {
+        let at_scaleway = sqs(&[
+            ("AWS_DEFAULT_REGION", "fr-par"),
+            ("SQS_ACCESS_KEY_ID", "queue-key"),
+            ("SQS_SECRET_ACCESS_KEY", "queue-secret"),
+            ("SQS_ENDPOINT", "https://sqs.mnq.fr-par.scaleway.com"),
+        ]);
+        let at_aws = sqs(&[("AWS_DEFAULT_REGION", "eu-west-1")]);
+        let local = sqs(&[("AWS_ENDPOINT_URL_SQS", "http://localhost:4566")]);
+
+        assert!(!can_count(&ConnectionConfig::Sqs(at_scaleway)));
+        assert!(can_count(&ConnectionConfig::Sqs(at_aws)));
+        assert!(can_count(&ConnectionConfig::Sqs(local)));
+        assert_eq!(host_of("https://SQS.mnq.nl-ams.scaleway.com:443/project-1"), "sqs.mnq.nl-ams.scaleway.com");
     }
 
     #[test]

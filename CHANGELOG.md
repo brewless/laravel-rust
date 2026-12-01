@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 - 2026-12-01
+
+Found while the schedule, a queue at Scaleway Queues, mail and files were proven live (BL-411).
+
+### Fixed
+
+- `/_ops/status` no longer asks a queue at Scaleway Queues how many jobs it holds. Scaleway
+  refuses the question (`InvalidQueryParameter: The query string is malformed or does not adhere
+  to the standards.`), and every status call, one per deploy and one per look at the console,
+  wrote that refusal to the application's log as an error. `jobs_waiting` is `0` there, as it was;
+  a queue at AWS itself and the `database` and `redis` connections are still counted.
+
 ## 0.2.0 - 2026-12-01
 
 The package is complete enough for a real application (BL-411).
