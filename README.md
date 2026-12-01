@@ -12,7 +12,7 @@ Built and tested against `laravel-rust` 0.1.2 and 0.1.3. Rust 1.99 or newer.
 
 ```toml
 [dependencies]
-brewless-laravel = "0.2"
+brewless-laravel = { version = "0.3", features = ["sqs"] }   # "sqs": see "Signed jobs"
 ```
 
 Two lines in the application. In `src/app.rs`, the provider:
@@ -102,11 +102,11 @@ worker has no `--tries`.
   "jobs_failed": 1,
   "failed": [{"id": "01a2337c-a30c-7364-9a05-5d9884ab548e", "name": "app::jobs::Explode", "queue": "default", "failed_at": "2026-12-01T21:04:11+00:00"}],
   "schedule": [{"expression": "0 * * * *", "timezone": "UTC", "task": "inspire"}],
-  "signed_jobs": false,
+  "signed_jobs": true,
   "edge_secrets": 1,
   "now": "2026-12-01T21:17:40+00:00",
   "package": "brewless-laravel",
-  "package_version": "0.2.1",
+  "package_version": "0.3.0",
   "framework": "laravel-rust",
   "framework_version": "0.1.2"
 }
@@ -120,12 +120,12 @@ worker has no `--tries`.
   counted, so it is not asked and `jobs_waiting` is 0 there.
 - The heartbeats are when `schedule:run` last ran and when the queue was last looked at, on
   this container: a small file in `storage/framework`, never the database.
-- `signed_jobs` is always `false`: see "How it differs". While the default queue connection is
-  `sqs`, the `schedule` key is left out and the same list is given as `tasks`. Brewless calls a
-  worker from the queue itself, one job per call, when the status names `schedule` and the
-  jobs are on a queue at the provider; this package cannot run one job from such a call, so it
-  keeps Brewless looking in every minute, as a version of the PHP package that does not sign
-  jobs does.
+- `signed_jobs` says whether the application signs the jobs it queues: see "Signed jobs".
+  `schedule` is what Brewless reads to call the scheduler only at the moments it has work. An
+  application whose jobs wait on a queue at the provider without being signed (no `sqs` feature
+  of this package, no application key, a FIFO queue, or `BREWLESS_SIGNED_JOBS=false`) leaves
+  `schedule` out and gives the same list as `tasks`: Brewless then keeps looking in every
+  minute, because a queue that delivered its jobs would have them dropped.
 - When `schedule:list --json` fails (a task with no occurrence within four years stops it),
   `schedule` is left out as well.
 
@@ -218,6 +218,106 @@ The application needs the framework's `sqs` feature:
 `laravel-rust = { version = "0.1", features = ["sqs"] }`. Failed jobs are kept in the
 `failed_jobs` table, so a queue at Scaleway still needs the database.
 
+### Signed jobs (feature `sqs`)
+
+Nothing stays running on a serverless container, so something has to call the worker. Without
+this feature Brewless calls it every minute, 1,440 times a day, and neither the worker nor a
+serverless database ever sleeps. With it the queue itself calls the worker the moment a job is
+put on it, crons call the scheduler only at the moments of the schedule, and nothing else wakes
+the worker.
+
+```toml
+brewless-laravel = { version = "0.3", features = ["sqs"] }
+```
+
+The provider then puts a driver of its own (`brewless-sqs`) in the place of the framework's,
+under the same connection name `sqs`: the application changes nothing. It is the contract of the
+PHP package, in the same names.
+
+**What goes on the queue.** One JSON object per job:
+
+```json
+{
+  "payload": "<the job as the framework wrote it, one string>",
+  "brewless_queue": "default",
+  "brewless_attempts": 0,
+  "brewless_signed_at": 1764630000,
+  "brewless_signature": "<HMAC-SHA256, 64 hex characters>"
+}
+```
+
+The signature is made with a key derived from the application key (`APP_KEY`), which every
+container of the application has; the ops secret is not used, because the container that serves
+visitors queues jobs too and does not have it. It covers the job, its queue, its attempts and the
+moment it was signed. After a rotation a job signed with one of `APP_PREVIOUS_KEYS` still runs.
+
+**What the queue delivers.** A queue trigger at Scaleway posts the message as it stands to `/`
+of the worker container, without any secret. A JSON object with the job as a string in `payload`
+is taken as a job, on a container that has the ops secret:
+
+| The message | Answer |
+| --- | --- |
+| Signature holds, signed within `BREWLESS_JOB_MAX_AGE` seconds (3600) and not more than a minute ahead | The job runs: `200 {"ok": true, "job": "<name>", "state": "done", "seconds": 0.4}`; `state` is `done`, `failed`, `released` or `delayed` |
+| No signature, one that does not hold, or signed too long ago | `200 {"ok": false, "dropped": true}`, and a warning in the log that says why, never what the job carries |
+| Delivered before and handled | `200 {"ok": false, "dropped": true}` |
+| Delivered before and still being handled by another request | `409 {"ok": false}`: the provider tries again later |
+| The worker for it could not be started | `200 {"ok": false}`, and the reason in the log |
+
+The answer is a success whatever became of the job: refused, the provider would deliver it again
+and again. A job that failed for good is kept with the failed jobs, once, and is not delivered
+again.
+
+**How the job runs.** With a worker of its own (`queue:work --stop-when-empty --queue=<queue>`,
+the application's own executable) that is handed that one message and nothing else, so the
+job's tries, backoff and `failed` hook and the failed jobs all apply as they do for
+`queue:work`. The provider takes the message off the queue once the request answers. A job that
+is tried again therefore goes back on its queue as a new message, one attempt further, signed
+again. A delay of more than 15 minutes, the most a queue at the provider takes, is written in the
+message, and a job that arrives early is put back for what is left.
+
+**Each delivery runs once.** A delivery is marked in the application's cache by its signature
+before it runs and when it is done, for as long as the signature is good. The provider
+delivering a message twice, or someone posting a message they saw, is dropped. The cache has to
+be one every container shares (`database`, `redis`); when it cannot be reached a delivery runs.
+
+**A job may take as long as one request to the worker.** Give the worker a `timeout` in
+`brewless.yml` above the longest job.
+
+**Reading the queue itself.** `queue:work`, `POST /_ops/queue` and the `queue` and `tick` tasks
+still read the queue with the queue's own key. What is read there needs no signature: only who
+holds that key can put a message on the queue.
+
+**Upgrading from a release that did not sign.** Jobs such a release left on the queue carry no
+signature and would be dropped once the queue delivers them. Brewless asks `/_ops/status` right
+before it lets the queue call the worker; the first time a container that signs is asked, it
+works what waits on the queue itself, for at most ten seconds. A queue with more work than that
+at the moment of the first deploy: call `POST /_ops/queue` until it is empty, or accept that the
+rest is dropped. The PHP package drops them all.
+
+**Not signed:** an application without `APP_KEY`, a FIFO queue (the framework's driver groups
+its messages; this one does not), a job the framework kept in its cache because it was too large
+for a message (`overflow`), and `BREWLESS_SIGNED_JOBS=false`. Then the framework's own driver
+stays and Brewless looks in every minute.
+
+### A file everybody may read (feature `s3`)
+
+Brewless puts a files address at the edge in front of the application's bucket and gives it as
+`AWS_URL`, so `Disk::url()` names it. The edge asks the bucket without a key: only a public file
+is served there, every other answers `403`. The framework's `s3` disk sends no ACL, so every file
+it writes is private (Laravel for PHP has `Storage::put($path, $contents, 'public')`). Until the
+framework has such an option:
+
+```rust
+let disk = laravel::storage::default_disk()?;
+disk.put("avatars/1.png", bytes).await?;
+brewless_laravel::files::make_public("avatars/1.png").await?;   // PutObjectAcl: public-read
+let url = disk.url("avatars/1.png").await?;                      // https://cdn.example.eu/avatars/1.png
+```
+
+`make_private` takes it back, `make_public_on(disk, path)` names another disk. The edge keeps a
+public file for a day unless the bucket says otherwise: give a file that changes a new name.
+`temporary_url` goes to the bucket itself and works for private files.
+
 ### Mail over SMTP (feature `mail`)
 
 The framework sends mail through Resend, SES or its log. The provider adds a mailer named `smtp`
@@ -255,6 +355,9 @@ message (`queued as <id>`) becomes the sent message's id. The mailer is added on
 | `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | The key of the queue, for the `sqs` connection only. Both, or neither. |
 | `SQS_ENDPOINT` | The endpoint of the queue (`https://sqs.mnq.fr-par.scaleway.com`). |
 | `SQS_REGION` | The region of the queue, when it is not `AWS_DEFAULT_REGION`. |
+| `BREWLESS_SIGNED_JOBS` | `false` keeps the framework's own `sqs` driver: nothing is signed. |
+| `BREWLESS_JOB_MAX_AGE` | Seconds a signed job is good for (3600). |
+| `APP_KEY`, `APP_PREVIOUS_KEYS` | What jobs are signed with, through a key derived from them. |
 | `MAIL_HOST`, `MAIL_PORT` (587) | The mail server. Without `MAIL_HOST` there is no `smtp` mailer. |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | The sign-in. Both, or neither. |
 | `MAIL_SCHEME` (or `MAIL_ENCRYPTION`) | `smtps`/`ssl`: TLS from the first byte. `tls`/`starttls`: STARTTLS. `plain`/`none`: no encryption, only without a sign-in. |
@@ -273,8 +376,10 @@ Read by the framework itself and set by Brewless: `QUEUE_CONNECTION`, `SQS_PREFI
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `mail` | on | The `smtp` mailer (`lettre` with rustls, the `ring` provider the framework installs, and the webpki roots). |
+| `sqs` | off | Signed jobs on a queue at Scaleway Queues (`aws-sdk-sqs`, which the framework's own `sqs` feature already brings). |
+| `s3` | off | `files::make_public` (`aws-sdk-s3`, which the framework's own `s3` feature already brings). |
 
-Without it: `brewless-laravel = { version = "0.2", default-features = false }`.
+Without mail: `brewless-laravel = { version = "0.3", default-features = false }`.
 
 ## How it differs from brewless/laravel
 
@@ -283,7 +388,9 @@ Without it: `brewless-laravel = { version = "0.2", default-features = false }`.
 | A command | Runs inside the request (`Artisan::call`). | Starts the application's own executable; a command that is not defined ends with the console's own error and exit code. |
 | Schedule time zone | `Europe/Amsterdam` unless `SCHEDULE_TIMEZONE` says otherwise. | Always `UTC`: the framework's scheduler has no time zone. `SCHEDULE_TIMEZONE` is not read. |
 | Queue tries | `--tries=3` on every call. | The job's own `tries`; the worker has no such option. |
-| Signed jobs (a queue trigger that delivers one job per call) | Yes. | No: the framework cannot be handed one job to run. `signed_jobs` is `false` and `schedule` is left out on `sqs`, so Brewless looks in every minute. |
+| Signed jobs (a queue trigger that delivers one job per call) | Always, on `sqs` and `database`. The job runs inside the request. | With the feature `sqs`, on `sqs`. The job runs with a worker of its own, started for that one message. The job is one string inside the message, so the signature does not depend on how the JSON is written. |
+| Jobs a release that did not sign left on the queue | Dropped. | Worked from the queue itself at the first status call, for ten seconds; what is left after that is dropped. |
+| A public file | `Storage::put($path, $contents, 'public')`. | `files::make_public($path)` after the write (feature `s3`). |
 | `failed[].failed_at`, heartbeats | The application's time zone. | UTC. |
 | Heartbeat store | A cache store (`BREWLESS_HEARTBEAT_STORE`, `file`). | A file in `storage/framework`; the variable is not read. |
 | Generated URLs behind the edge | Right by itself. | Right with `brewless_laravel::run`, or when the edge sends `X-Forwarded-Host`. |
@@ -295,7 +402,7 @@ Without it: `brewless-laravel = { version = "0.2", default-features = false }`.
 
 ## Not there
 
-Parts of the PHP package this crate does not have: signed queue jobs, antivirus, capacity boosts,
+Parts of the PHP package this crate does not have: signed jobs on the `database` queue, antivirus, capacity boosts,
 edge publish and redirects, tenant databases, mail events (`/_ops/mail-events`) and mail copies,
 sending crawlers away from the container's address, `security.txt`, the Redis certificate of a
 cache at Scaleway, persistent database connections, tinker, WebMCP, counting failed attempts on

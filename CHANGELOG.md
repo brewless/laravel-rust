@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.0 - 2026-12-02
+
+The worker sleeps: a queue at Scaleway Queues calls it when a job arrives (BL-411).
+
+### Added
+
+- Cargo feature `sqs`: every job the `sqs` connection queues is signed with a key derived from
+  the application key, by a driver the provider puts in the place of the framework's own under
+  the same connection name. A queue trigger at Scaleway posts a job to `/` of the worker without
+  any secret; a job whose signature holds, and that was signed within `BREWLESS_JOB_MAX_AGE`
+  seconds (3600), runs there with a worker of its own, as `queue:work` runs it. The names
+  (`brewless_signature`, `brewless_queue`, `brewless_attempts`, `brewless_signed_at`) and the
+  answers (`200` whatever became of the job, `{"ok": false, "dropped": true}` for one that is not
+  run, `409` for one another request is handling) are those of the PHP package.
+- Each delivery runs once, marked in the application's cache by its signature. A job that is
+  tried again goes back on its queue as a new message, one attempt further, signed again.
+- `/_ops/status` reports `signed_jobs: true` and always the `schedule` for an application that
+  signs, so Brewless calls the scheduler only at the moments of the schedule and lets the queue
+  call the worker. The first status call of a container works what a release that did not sign
+  left on the queue, for at most ten seconds.
+- After a rotation of `APP_KEY`, a job signed with one of `APP_PREVIOUS_KEYS` still runs.
+- `BREWLESS_SIGNED_JOBS=false` keeps the framework's own driver.
+- Cargo feature `s3`: `files::make_public`, `make_private` and `make_public_on` set who may
+  read a file in the application's bucket. The framework's `s3` disk writes every file private,
+  and the files address at the edge only serves public ones.
+
+### Changed
+
+- A `POST /` without a secret whose body is a JSON object with a string in `payload` is taken
+  as a job on a container that has the ops secret, and answered; before, it went on to the
+  application. The body of such a post is read whatever its content type, except a form.
+- Without the feature `sqs`, or when nothing can be signed, everything is as it was: `schedule`
+  is left out on `sqs` and Brewless looks in every minute.
+
 ## 0.2.1 - 2026-12-01
 
 Found while the schedule, a queue at Scaleway Queues, mail and files were proven live (BL-411).
