@@ -1,65 +1,186 @@
 //! Restores the visitor's hostname, scheme and address on requests that came through the edge.
 //!
 //! The edge (bunny.net) reaches the container on the container's own address and sends the
-//! hostname the visitor asked for in `Cdn-Host`, together with the shared edge secret in
-//! `X-Brewless-Edge`. Only with that secret is the hostname believed, and only for the
-//! application's own domains and their subdomains.
+//! hostname the visitor asked for in `Cdn-Host` (or `X-Forwarded-Host`), together with the shared
+//! edge secret in `X-Brewless-Edge`. Only with that secret is the hostname believed, and only for
+//! the application's own domains and their subdomains.
+//!
+//! # What the framework made of the request, and what is done about it
+//!
+//! Laravel for Rust works out a request's origin (scheme and host) and the visitor's address
+//! once, in its kernel, before any middleware runs, from the forwarded headers of the proxies
+//! the application trusts. Generated URLs, redirects and signed URLs use that origin;
+//! `Request::ip()` that address. At Scaleway every request reaches the container from a proxy
+//! on `127.0.0.1`, whoever sent it, so "which proxy" says nothing: the edge secret does.
+//!
+//! [`TrustEdge`] is the first middleware. It compares what the kernel believed with what the
+//! secret allows:
+//!
+//! 1. The same: the request goes on.
+//! 2. Different, and the application handed over its router ([`run`](crate::run) or
+//!    [`behind_edge`](crate::behind_edge)): the request is given the forwarded headers the
+//!    secret allows and nothing else, and is sent through the application once more. The kernel
+//!    then reads only what was checked. This is the complete answer.
+//! 3. Different, without the router: a hostname that came from a forwarded header nobody
+//!    vouched for is refused with a 400, because a link in a password mail would carry it.
+//!    Anything else goes on with what the kernel made of it.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 
+use laravel::axum::Router;
+use laravel::axum::extract::ConnectInfo;
 use laravel::http::{HeaderValue, Middleware, Next, Request, Response, header};
+use tower_service::Service;
 
-use crate::config::{BrewlessConfig, EDGE_HOST_HEADER, EDGE_SECRET_HEADER};
+use crate::config::{BrewlessConfig, EDGE_HOST_HEADER, EDGE_SECRET_HEADER, without_port};
 use crate::secret;
+
+/// The proxies between a visitor and the application that are not the visitor: the container's
+/// own network at the provider. The framework is told to read their forwarded headers.
+pub const CONTAINER_NETWORKS: [&str; 7] = [
+    "127.0.0.0/8",
+    "::1/128",
+    "100.64.0.0/10",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+];
 
 /// Set on a request that carried the edge secret: it came through the edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FromEdge;
 
+/// Set on a request that came in on the test address Brewless gives an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnPreview;
+
 /// The visitor's address as the package picked it from `X-Forwarded-For`.
 ///
-/// Laravel for Rust 0.1.2 keeps the address `Request::ip()` answers with in a type a package
-/// cannot set, so the address is offered here: `request.extension::<VisitorAddress>()`.
+/// With the application's router handed over ([`run`](crate::run)) this is also what
+/// `Request::ip()` answers. Without it `Request::ip()` is the last proxy outside the container's
+/// network (an edge server), and the visitor is offered here:
+/// `request.extension::<VisitorAddress>()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisitorAddress(pub IpAddr);
+
+/// Set on a request the package sent through the application a second time.
+#[derive(Debug, Clone, Copy)]
+struct Checked;
+
+/// Where the application's router waits for the requests that pass the kernel a second time.
+///
+/// A config section of its own: the provider makes one, the middleware holds it, and
+/// [`behind_edge`](crate::behind_edge) fills it once the application exists.
+#[derive(Clone, Default)]
+pub struct EdgeGate {
+    router: Arc<OnceLock<Router>>,
+}
+
+impl EdgeGate {
+    /// Hand over the router. The first one stays.
+    pub fn open(&self, router: Router) {
+        let _ = self.router.set(router);
+    }
+
+    /// Whether the router was handed over.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.router.get().is_some()
+    }
+}
+
+impl std::fmt::Debug for EdgeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeGate").field("open", &self.is_open()).finish()
+    }
+}
 
 /// The global middleware that believes the edge, and nobody else.
 #[derive(Debug, Clone)]
 pub struct TrustEdge {
     config: Arc<BrewlessConfig>,
+    gate: EdgeGate,
 }
 
 impl TrustEdge {
-    pub(crate) const fn new(config: Arc<BrewlessConfig>) -> Self {
-        Self { config }
+    pub(crate) const fn new(config: Arc<BrewlessConfig>, gate: EdgeGate) -> Self {
+        Self { config, gate }
     }
 }
 
 impl Middleware for TrustEdge {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
-        let config = &self.config;
-        let on_container_address = request.header(header::HOST).is_some_and(is_container_address);
-        let forwarded_for = forwarded_for(&request);
-
-        // No edge secret, so no edge in front: only the provider's own front end, which appends
-        // the address it saw. What a visitor wrote in front of that is not believed.
-        if config.edge_secrets.is_empty() {
-            if on_container_address {
-                mark_secure(&mut request);
-            }
-            keep_only(&mut request, visitor_address(&forwarded_for, 1));
-
+        // The second time around the kernel read what was checked the first time.
+        if request.extension::<Checked>().is_some() {
             return Ok(next.run(request).await);
         }
 
-        let from_edge = request
-            .header(EDGE_SECRET_HEADER)
-            .is_some_and(|given| secret::accepted(&config.edge_secrets, given));
+        // Nothing has touched the request since the kernel read it: this is what it believed.
+        let kernel_origin = request.origin();
+        let kernel_address = request.ip();
+        let forwarded_host = first_value(&request, "x-forwarded-host");
+        let peer = request
+            .extension::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip().to_canonical());
+
+        self.restore(&mut request);
+
+        let origin = request.origin();
+        let address = request
+            .extension::<VisitorAddress>()
+            .map(|visitor| visitor.0)
+            .or(peer)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        if kernel_origin == origin && kernel_address == address {
+            return Ok(next.run(request).await);
+        }
+
+        if let Some(router) = self.gate.router.get() {
+            // The kernel keeps the address it picked unless it is given one to pick again.
+            if let Ok(value) = HeaderValue::try_from(address.to_string()) {
+                request.headers_mut().insert("x-forwarded-for", value);
+            }
+            request.extensions_mut().insert(Checked);
+
+            let mut router = router.clone();
+            let response = match router.call(request.into_http()).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
+
+            return Ok(Response::from_http(response));
+        }
+
+        // A hostname from a forwarded header that the secret does not cover.
+        if forwarded_host.is_some() && authority(&kernel_origin) != authority(&origin) {
+            return Ok(Response::new("Bad Request").with_status(400));
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+impl TrustEdge {
+    /// Leave on the request only what is believed: the hostname the edge names, HTTPS where
+    /// nothing else gets through, and the one address in `X-Forwarded-For` that is the visitor's.
+    fn restore(&self, request: &mut Request) {
+        let config = &self.config;
+        let forwarded_for = forwarded_for(request);
+
+        let from_edge = !config.edge_secrets.is_empty()
+            && request
+                .header(EDGE_SECRET_HEADER)
+                .is_some_and(|given| secret::accepted(&config.edge_secrets, given));
+
+        // The edge names the visitor's hostname in a header of its own, or as a proxy does.
         let host = if from_edge {
             request
                 .header(EDGE_HOST_HEADER)
                 .and_then(|host| edge_host(host, &config.domains))
+                .or_else(|| first_value(request, "x-forwarded-host").and_then(|host| edge_host(&host, &config.domains)))
         } else {
             None
         };
@@ -70,26 +191,62 @@ impl Middleware for TrustEdge {
 
         if let Some(host) = host.and_then(|host| HeaderValue::try_from(host).ok()) {
             request.headers_mut().insert(header::HOST, host);
-            // A forwarded host the application chose to trust would win over Host.
-            request.headers_mut().remove("x-forwarded-host");
         }
 
-        if from_edge || on_container_address {
-            mark_secure(&mut request);
+        let arrived_on = request.header(header::HOST).map(str::to_owned).unwrap_or_default();
+        let on_preview = !from_edge && config.is_preview(&arrived_on);
+        // Without an edge the provider's front end is the only proxy, and it says how it was reached.
+        let front_end_says_https = config.edge_secrets.is_empty()
+            && first_value(request, "x-forwarded-proto").is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+        let secure = from_edge || on_preview || is_container_address(&arrived_on) || front_end_says_https;
+
+        if on_preview {
+            request.extensions_mut().insert(OnPreview);
         }
 
-        let visitor = if from_edge {
-            visitor_address(&forwarded_for, config.edge_hops.max(1))
-        } else {
-            None
-        };
-        keep_only(&mut request, visitor);
+        // What a proxy says about the hostname and the scheme is never passed on as it came.
+        let headers = request.headers_mut();
+        for name in [
+            "forwarded",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-proto",
+        ] {
+            headers.remove(name);
+        }
+        if secure {
+            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            headers.insert("x-forwarded-port", HeaderValue::from_static("443"));
+        }
+
+        // Through the edge the visitor stands as many entries from the end as the edge writes.
+        // Without the edge the provider's front end appended the address it saw itself, so the
+        // last entry outside the container's network is whoever connected: never one a visitor
+        // wrote in front.
+        let hops = if from_edge { config.edge_hops.max(1) } else { 1 };
+        keep_only(request, visitor_address(&forwarded_for, hops));
 
         // The secret has done its job; nothing further down needs to see it.
         request.headers_mut().remove(EDGE_SECRET_HEADER);
-
-        Ok(next.run(request).await)
     }
+}
+
+/// The first value of a header that lists one value per proxy.
+fn first_value(request: &Request, name: &str) -> Option<String> {
+    request
+        .header(name)
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The host (and port) of an origin, lower case.
+fn authority(origin: &str) -> String {
+    origin
+        .split_once("://")
+        .map_or(origin, |(_, authority)| authority)
+        .to_ascii_lowercase()
 }
 
 /// Every `X-Forwarded-For` the request still carries, as one list.
@@ -101,14 +258,6 @@ fn forwarded_for(request: &Request) -> String {
         .filter_map(|value| value.to_str().ok())
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// HTTPS on port 443: the edge and the provider's front end let nothing else through, whatever
-/// the container itself saw. `Request::origin()` reads these headers.
-fn mark_secure(request: &mut Request) {
-    let headers = request.headers_mut();
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-    headers.insert("x-forwarded-port", HeaderValue::from_static("443"));
 }
 
 /// `X-Forwarded-For` as only this address, or without it.
@@ -132,14 +281,7 @@ fn keep_only(request: &mut Request, address: Option<IpAddr>) {
 /// `<name>.functions.fnc.<region>.scw.cloud`, one name under the region's functions domain.
 #[must_use]
 pub fn is_container_address(host: &str) -> bool {
-    let host = host.rsplit_once(':').map_or(host, |(name, port)| {
-        if port.bytes().all(|byte| byte.is_ascii_digit()) {
-            name
-        } else {
-            host
-        }
-    });
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = without_port(host).trim_end_matches('.').to_ascii_lowercase();
 
     let Some(rest) = host.strip_suffix(".scw.cloud") else {
         return false;
@@ -154,7 +296,7 @@ pub fn is_container_address(host: &str) -> bool {
     is_region(region) && is_label(name)
 }
 
-/// `fr-par`, `nl-ams`, `pl-waw`: two letters, a dash, three letters.
+/// `fr-par`, `nl-ams`, `pl-waw`, `it-mil`: two letters, a dash, three letters.
 fn is_region(region: &str) -> bool {
     let bytes = region.as_bytes();
 
@@ -337,6 +479,7 @@ mod tests {
         ));
         assert!(is_container_address("X1.functions.fnc.nl-ams.scw.cloud."));
         assert!(is_container_address("x1.functions.fnc.pl-waw.scw.cloud:443"));
+        assert!(is_container_address("x1.functions.fnc.it-mil.scw.cloud"));
 
         for other in [
             "functions.fnc.fr-par.scw.cloud",

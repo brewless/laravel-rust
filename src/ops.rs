@@ -15,9 +15,9 @@ use laravel::http::{Json, Method, Middleware, Next, Request, Response, header};
 use serde_json::{Map, Value, json};
 
 use crate::cache::is_ops_path;
-use crate::config::{BrewlessConfig, OPS_SECRET_HEADER};
+use crate::config::{BrewlessConfig, OPS_SECRET_HEADER, QUEUE_SECONDS};
 use crate::runtime::{self, Failed, Ran};
-use crate::secret;
+use crate::{heartbeat, queue, secret};
 
 /// The global middleware that answers the ops routes.
 #[derive(Debug, Clone)]
@@ -72,9 +72,15 @@ impl Middleware for OpsRoutes {
         Ok(match (method, path.as_str()) {
             (Method::POST, "/_ops/migrate") => release(&body).await,
             (Method::POST, "/_ops/command") => command(&body).await,
-            (Method::GET, "/_ops/status") => status(&self.config),
-            (Method::POST, "") => trigger_task(&body),
-            // The routes this trial leaves out (schedule, queue, queue/retry, malware, mail-events).
+            (Method::POST, "/_ops/schedule") => attempt(schedule().await),
+            (Method::POST, "/_ops/queue") => match queues(&body) {
+                Ok(queues) => attempt(work_queue(queues.as_deref()).await),
+                Err(refused) => refused,
+            },
+            (Method::POST, "/_ops/queue/retry") => attempt(retry_failed().await),
+            (Method::GET, "/_ops/status") => status(&self.config).await,
+            (Method::POST, "") => trigger_task(&body).await,
+            // The routes the package does not have (malware, mail-events).
             _ => next.run(request).await,
         })
     }
@@ -263,52 +269,166 @@ async fn command(body: &Value) -> Response {
     }
 }
 
-/// `GET /_ops/status`: how the application is doing, in the keys of the PHP package. What this
-/// trial does not have (schedule, workers, failed jobs) is empty, of the right type.
+/// The answer of a task: its own keys next to `ok`, or a 500 without the reason, which may quote
+/// the data it failed on. The reason is reported to the application's log.
+fn attempt(result: Result<Value, Failed>) -> Response {
+    match result {
+        Ok(Value::Object(mut keys)) => {
+            let mut body = Map::new();
+            body.insert("ok".to_owned(), Value::Bool(true));
+            body.append(&mut keys);
+            answer(200, Value::Object(body))
+        }
+        Ok(other) => answer(200, json!({ "ok": true, "result": other })),
+        Err(error) => {
+            report(error);
+            answer(500, json!({ "ok": false }))
+        }
+    }
+}
+
+/// One tick of the scheduler: what `schedule:run` does every minute on a server.
+async fn schedule() -> Result<Value, Failed> {
+    let started = Instant::now();
+    let ran = runtime::run("schedule:run").await?;
+
+    heartbeat::beat(heartbeat::SCHEDULE);
+
+    Ok(json!({ "output": ran.output, "seconds": runtime::seconds(started.elapsed()) }))
+}
+
+/// Work the queue until it is empty or the time is up: the named queues, the first first, or
+/// the application's default.
+async fn work_queue(queues: Option<&[String]>) -> Result<Value, Failed> {
+    let started = Instant::now();
+
+    // The queue was looked at; that is the sign of life, whether or not there was work.
+    heartbeat::beat(heartbeat::QUEUE);
+
+    // Nothing due: do not start a worker.
+    if !queue::has_work(queues).await {
+        return Ok(json!({ "output": "", "seconds": runtime::seconds(started.elapsed()) }));
+    }
+
+    let ran = runtime::run(&runtime::queue_work(queues, QUEUE_SECONDS)).await?;
+
+    Ok(json!({ "output": ran.output, "seconds": runtime::seconds(started.elapsed()) }))
+}
+
+/// Put every failed job back on the queue.
+async fn retry_failed() -> Result<Value, Failed> {
+    let failed = runtime::failed_jobs(&runtime::run("queue:failed").await?.output).len();
+
+    if failed > 0 {
+        runtime::run("queue:retry all").await?;
+    }
+
+    Ok(json!({ "retried": failed }))
+}
+
+/// `GET /_ops/status`: how the schedule and the queue are doing, in the keys of the PHP package.
+/// Which jobs failed, not why: an error can quote the data it failed on.
 ///
 /// `edge_secrets` says how many edge secrets this container holds, never which: one normally,
 /// two while Brewless is replacing it.
-fn status(config: &BrewlessConfig) -> Response {
-    answer(
-        200,
-        json!({
-            "ok": true,
-            "release": config.release,
-            "schedule_heartbeat": null,
-            "queue_heartbeat": null,
-            "jobs_waiting": 0,
-            "jobs_failed": 0,
-            "failed": [],
-            "schedule": [],
-            "edge_secrets": config.edge_secrets.len(),
-            "now": runtime::now(),
-            "package": env!("CARGO_PKG_NAME"),
-            "package_version": crate::VERSION,
-            "framework": "laravel-rust",
-            "framework_version": laravel::VERSION,
-        }),
-    )
-}
+///
+/// `signed_jobs` is `false`: the framework cannot be handed one job to run, so a queue at the
+/// provider cannot deliver jobs one by one. While the application's jobs wait on such a queue
+/// (`sqs`) the `schedule` key is left out, as a version of the PHP package that does not sign
+/// leaves it out, and Brewless keeps looking in every minute. The moments are then listed under
+/// `tasks`.
+async fn status(config: &BrewlessConfig) -> Response {
+    let failed = match runtime::run("queue:failed").await {
+        Ok(ran) => runtime::failed_jobs(&ran.output),
+        Err(error) => {
+            report(error);
+            Vec::new()
+        }
+    };
+    let moments = match runtime::run("schedule:list --json").await {
+        Ok(Ran { exit_code: 0, output }) => runtime::scheduled_moments(&output),
+        Ok(_) => None,
+        Err(error) => {
+            report(error);
+            None
+        }
+    };
+    let on_provider_queue = queue::default_driver(&laravel::config()) == "sqs";
 
-/// `POST /` with the secret in the body: a trigger of the provider posts its JSON arguments to
-/// the root of the container and cannot choose a path, so the task is named in the body. This
-/// trial has no schedule and no queue to run: each task answers as one that had nothing to do.
-fn trigger_task(body: &Value) -> Response {
-    if !queues_are_names(body.get("queues")) {
-        return answer(
-            422,
-            json!({ "ok": false, "error": "Name the queues as a list of names." }),
+    let mut body = json!({
+        "ok": true,
+        "release": config.release,
+        "schedule_heartbeat": heartbeat::last(heartbeat::SCHEDULE),
+        "queue_heartbeat": heartbeat::last(heartbeat::QUEUE),
+        "jobs_waiting": queue::waiting().await.unwrap_or(0),
+        "jobs_failed": failed.len(),
+        "failed": failed.iter().take(20).map(runtime::FailedJob::to_json).collect::<Vec<_>>(),
+        "signed_jobs": false,
+        "edge_secrets": config.edge_secrets.len(),
+        "now": runtime::now(),
+        "package": env!("CARGO_PKG_NAME"),
+        "package_version": crate::VERSION,
+        "framework": "laravel-rust",
+        "framework_version": laravel::VERSION,
+    });
+
+    if let (Some(moments), Some(body)) = (moments, body.as_object_mut()) {
+        body.insert(
+            if on_provider_queue { "tasks" } else { "schedule" }.to_owned(),
+            Value::Array(moments),
         );
     }
 
-    let nothing = || json!({ "output": "", "seconds": 0.0 });
+    answer(200, body)
+}
+
+/// `POST /` with the secret in the body: a trigger of the provider posts its JSON arguments to
+/// the root of the container and cannot choose a path, so the task is named in the body.
+async fn trigger_task(body: &Value) -> Response {
+    let queues = match queues(body) {
+        Ok(queues) => queues,
+        Err(refused) => return refused,
+    };
 
     match body.get("task").and_then(Value::as_str) {
-        Some("schedule" | "queue") => answer(200, json!({ "ok": true, "output": "", "seconds": 0.0 })),
+        Some("schedule") => attempt(schedule().await),
+        Some("queue") => attempt(work_queue(queues.as_deref()).await),
         // The usual tick: plan first, then work what was planned.
-        Some("tick") => answer(200, json!({ "ok": true, "schedule": nothing(), "queue": nothing() })),
+        Some("tick") => {
+            let planned = match schedule().await {
+                Ok(planned) => planned,
+                Err(error) => return attempt(Err(error)),
+            };
+
+            attempt(
+                work_queue(queues.as_deref())
+                    .await
+                    .map(|worked| json!({ "schedule": planned, "queue": worked })),
+            )
+        }
         _ => answer(422, json!({ "ok": false, "error": "unknown task" })),
     }
+}
+
+/// The queues to work, as the trigger names them (`queues`), the first first; `None` when it
+/// names none and the application's default is meant. A 422 when what it sent is not a list of
+/// one to twenty names.
+fn queues(body: &Value) -> Result<Option<Vec<String>>, Response> {
+    let named = body.get("queues");
+
+    if !queues_are_names(named) {
+        return Err(answer(
+            422,
+            json!({ "ok": false, "error": "Name the queues as a list of names." }),
+        ));
+    }
+
+    Ok(named.and_then(Value::as_array).map(|queues| {
+        queues
+            .iter()
+            .filter_map(|queue| queue.as_str().map(str::to_owned))
+            .collect()
+    }))
 }
 
 /// `queues` is absent, or a list of one to twenty queue names.

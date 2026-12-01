@@ -196,6 +196,196 @@ pub async fn run(command: &str) -> Result<Ran, Failed> {
     })
 }
 
+/// The worker for one call: until the queue is empty or the time is up, the named queues first.
+#[must_use]
+pub fn queue_work(queues: Option<&[String]>, seconds: u64) -> String {
+    let mut command = format!("queue:work --stop-when-empty --max-time={seconds}");
+
+    if let Some(queues) = queues.filter(|queues| !queues.is_empty()) {
+        command.push_str(" --queue=");
+        command.push_str(&queues.join(","));
+    }
+
+    command
+}
+
+/// The moments the application's schedule has work, from what `schedule:list --json` printed:
+/// each task's cron expression, its time zone, and what it runs. `None` when what was printed is
+/// not that list.
+///
+/// One line of JSON, a list of objects:
+///
+/// ```json
+/// [{"expression":"0 * * * *","command":"app inspire","description":null,
+///   "next_due_date":"2026-12-01 22:00:00 +00:00","next_due_date_human":"37 minutes from now",
+///   "timezone":"UTC","has_mutex":false,"repeat_seconds":null,"environments":[],"on_one_server":false}]
+/// ```
+///
+/// `description` is the name a task was given (`.name("...")`), `command` what it runs. The
+/// framework writes a console command as `app <command>`, whatever the executable is called;
+/// the `app ` is dropped. Every schedule is read in UTC.
+#[must_use]
+pub fn scheduled_moments(printed: &str) -> Option<Vec<serde_json::Value>> {
+    let listed: Vec<serde_json::Value> = printed
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('['))
+        .find_map(|line| serde_json::from_str(line).ok())?;
+
+    listed
+        .iter()
+        .map(|task| {
+            let text = |key: &str| {
+                task.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            };
+            let command = text("command").map(|command| command.strip_prefix("app ").unwrap_or(command));
+
+            Some(serde_json::json!({
+                "expression": text("expression")?,
+                "timezone": text("timezone").unwrap_or("UTC"),
+                "task": text("description").or(command).unwrap_or_default(),
+            }))
+        })
+        .collect()
+}
+
+/// A job that failed for good, as `queue:failed` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    pub id: String,
+    pub name: Option<String>,
+    pub queue: String,
+    pub failed_at: Option<String>,
+}
+
+impl FailedJob {
+    /// The keys of the PHP package.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "queue": self.queue,
+            "failed_at": self.failed_at,
+        })
+    }
+}
+
+/// The failed jobs in what `queue:failed` printed: a table with the columns `ID`, `Queue`
+/// (`connection:queue`), `Job` and `Failed at`, drawn with or without borders. Lines that are
+/// not a row of that table (a border, a message, a warning) are skipped.
+#[must_use]
+pub fn failed_jobs(printed: &str) -> Vec<FailedJob> {
+    let mut jobs = Vec::new();
+    let mut in_table = false;
+
+    for line in printed.lines() {
+        let cells = cells(line);
+
+        if !in_table {
+            in_table = cells.first().is_some_and(|cell| cell.eq_ignore_ascii_case("id"))
+                && cells.get(1).is_some_and(|cell| cell.eq_ignore_ascii_case("queue"));
+            continue;
+        }
+
+        let [id, queue, rest @ ..] = cells.as_slice() else {
+            continue;
+        };
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            continue;
+        }
+
+        let (name, failed_at) = match rest {
+            [name, failed_at, ..] => (Some(name), Some(failed_at)),
+            // A job without a name leaves its cell empty, and the columns close up.
+            [only] if is_moment(only) => (None, Some(only)),
+            [only] => (Some(only), None),
+            [] => (None, None),
+        };
+
+        jobs.push(FailedJob {
+            id: id.clone(),
+            name: name.filter(|name| !name.is_empty()).cloned(),
+            // `connection:queue`; the PHP package names the queue alone.
+            queue: queue
+                .split_once(':')
+                .map_or(queue.as_str(), |(_, queue)| queue)
+                .to_owned(),
+            failed_at: failed_at.and_then(|moment| moment_as_iso8601(moment)),
+        });
+    }
+
+    jobs
+}
+
+/// The cells of one line of a table: split on the borders when it has them, else on two spaces
+/// or more.
+fn cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let bordered = line.contains('|') || line.contains('\u{2502}') || line.contains('\u{2506}');
+
+    let cells: Vec<String> = if bordered {
+        line.split(['|', '\u{2502}', '\u{2506}', '\u{2551}'])
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    } else {
+        let mut cells = Vec::new();
+        let mut rest = line;
+        while let Some(end) = rest.find("  ") {
+            cells.push(rest[..end].trim().to_owned());
+            rest = rest[end..].trim_start();
+        }
+        cells.push(rest.trim().to_owned());
+        cells
+    };
+
+    // The borders at both ends leave an empty cell there.
+    let cells: Vec<String> = if bordered {
+        let last = cells.len().saturating_sub(1);
+        cells
+            .into_iter()
+            .enumerate()
+            .filter(|(index, cell)| !((*index == 0 || *index == last) && cell.is_empty()))
+            .map(|(_, cell)| cell)
+            .collect()
+    } else {
+        cells
+    };
+
+    cells
+}
+
+/// `2026-12-01 20:15:00`, with or without a `T` and a zone behind it.
+fn is_moment(text: &str) -> bool {
+    let bytes = text.as_bytes();
+
+    bytes.len() >= 19
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b' ' || bytes[10] == b'T')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+}
+
+/// A moment the console printed, as ISO 8601. The framework's clock is in UTC and its console
+/// prints the time of day without naming a zone, so a moment without one is in UTC.
+fn moment_as_iso8601(moment: &str) -> Option<String> {
+    if !is_moment(moment) {
+        return None;
+    }
+
+    let (date, time) = (&moment[..10], &moment[11..19]);
+
+    Some(match moment[19..].trim() {
+        "" | "UTC" | "Z" => format!("{date}T{time}+00:00"),
+        zone => format!("{date}T{time}{zone}"),
+    })
+}
+
 /// Cut what was printed off at [`OUTPUT_LIMIT`] characters, with `...` behind it, as Laravel's
 /// `Str::limit` does.
 #[must_use]
@@ -343,6 +533,82 @@ mod tests {
         assert_eq!(limit(&"a".repeat(OUTPUT_LIMIT)).len(), OUTPUT_LIMIT);
         assert_eq!(limit(&"é".repeat(OUTPUT_LIMIT + 5)).chars().count(), OUTPUT_LIMIT + 3);
         assert!(limit(&"a".repeat(OUTPUT_LIMIT + 1)).ends_with("a..."));
+    }
+
+    #[test]
+    fn the_schedule_is_read_from_what_the_console_prints() {
+        let printed = concat!(
+            "   WARN  Cache store `memory` keeps its locks in one process.\n",
+            r#"[{"expression":"0 * * * *","command":"app inspire","description":null,"timezone":"UTC"},"#,
+            r#"{"expression":"*/5 * * * *","command":"app reports:send '--weekly'","description":"Weekly report","timezone":"UTC"},"#,
+            r#"{"expression":"30 7 * * 1-5","command":"/usr/bin/backup","description":null}]"#,
+            "\n"
+        );
+
+        assert_eq!(
+            scheduled_moments(printed).unwrap(),
+            [
+                serde_json::json!({ "expression": "0 * * * *", "timezone": "UTC", "task": "inspire" }),
+                serde_json::json!({ "expression": "*/5 * * * *", "timezone": "UTC", "task": "Weekly report" }),
+                serde_json::json!({ "expression": "30 7 * * 1-5", "timezone": "UTC", "task": "/usr/bin/backup" }),
+            ]
+        );
+        assert_eq!(scheduled_moments("[]\n").unwrap(), Vec::<serde_json::Value>::new());
+    }
+
+    #[test]
+    fn what_is_not_the_schedule_is_no_schedule() {
+        assert_eq!(scheduled_moments(""), None);
+        assert_eq!(
+            scheduled_moments("scheduled task `x` has no occurrence within four years\n"),
+            None
+        );
+        assert_eq!(scheduled_moments(r#"[{"command":"app inspire"}]"#), None);
+        assert_eq!(scheduled_moments("[1, 2]"), None);
+    }
+
+    #[test]
+    fn failed_jobs_are_read_from_the_consoles_table() {
+        let printed = concat!(
+            "ID                                    Queue             Job                             Failed at\n",
+            "01a2337c-a30c-7364-9a05-5d9884ab548e  database:default  http::handlers::proof::Explode  2026-12-01 21:22:16\n",
+            "01a2337c-0000-7364-9a05-5d9884ab548e  sqs:mail                                          2026-12-01 20:15:00\n",
+        );
+
+        assert_eq!(
+            failed_jobs(printed),
+            [
+                FailedJob {
+                    id: "01a2337c-a30c-7364-9a05-5d9884ab548e".to_owned(),
+                    name: Some("http::handlers::proof::Explode".to_owned()),
+                    queue: "default".to_owned(),
+                    failed_at: Some("2026-12-01T21:22:16+00:00".to_owned()),
+                },
+                FailedJob {
+                    id: "01a2337c-0000-7364-9a05-5d9884ab548e".to_owned(),
+                    name: None,
+                    queue: "mail".to_owned(),
+                    failed_at: Some("2026-12-01T20:15:00+00:00".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_instead_of_a_table_is_no_failed_job() {
+        assert!(failed_jobs("No failed jobs found.\n").is_empty());
+        assert!(failed_jobs("Failed jobs aren't kept. `config.queue.failed` is `FailedJobs::Discard`.\n").is_empty());
+        assert!(failed_jobs("").is_empty());
+        assert!(failed_jobs("error: connection refused\nID  nothing\n").is_empty());
+    }
+
+    #[test]
+    fn the_worker_runs_until_the_queue_is_empty_or_the_time_is_up() {
+        assert_eq!(queue_work(None, 45), "queue:work --stop-when-empty --max-time=45");
+        assert_eq!(
+            queue_work(Some(&["high".to_owned(), "default".to_owned()]), 45),
+            "queue:work --stop-when-empty --max-time=45 --queue=high,default"
+        );
     }
 
     #[test]

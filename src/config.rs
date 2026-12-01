@@ -14,6 +14,13 @@ pub const EDGE_HOST_HEADER: &str = "cdn-host";
 /// Seconds an ops request may take: the framework's own limit is 30 seconds per route.
 pub const OPS_TIME_LIMIT: u64 = 900;
 
+/// One call works the queue for at most this long: inside one trigger interval and one request.
+pub const QUEUE_SECONDS: u64 = 45;
+
+/// The test domains Brewless gives environments an address under, unless
+/// `BREWLESS_PREVIEW_DOMAINS` says otherwise.
+pub const PREVIEW_DOMAIN: &str = "brewless.dev";
+
 /// Commands that never end by themselves, so they never run over HTTP.
 pub const NEVER_ENDING: [&str; 10] = [
     "tinker",
@@ -53,6 +60,9 @@ pub struct BrewlessConfig {
     pub domains: Vec<String>,
     /// `BREWLESS_EDGE_CACHE` (3600): seconds the edge may keep a public page; 0 turns it off.
     pub edge_cache: u64,
+    /// `BREWLESS_PREVIEW_DOMAINS` (`brewless.dev`), comma separated: a name under one of these
+    /// is the test address Brewless gave the environment.
+    pub preview_domains: Vec<String>,
 }
 
 impl BrewlessConfig {
@@ -79,8 +89,31 @@ impl BrewlessConfig {
                 .get::<String>("BREWLESS_EDGE_HOPS")
                 .map_or(2, |hops| usize::try_from(php_int(&hops)).unwrap_or(0)),
             domains: domains(text("BREWLESS_DOMAINS").as_deref(), app_url),
-            edge_cache: edge_cache_seconds(env.get::<String>("BREWLESS_EDGE_CACHE").as_deref()),
+            edge_cache: edge_cache_seconds(set_or_empty(env, "BREWLESS_EDGE_CACHE").as_deref()),
+            preview_domains: listed(
+                &env.get::<String>("BREWLESS_PREVIEW_DOMAINS")
+                    .unwrap_or_else(|| PREVIEW_DOMAIN.to_owned()),
+            ),
         }
+    }
+
+    /// Whether the application runs on Brewless: it was given a secret or a release number.
+    #[must_use]
+    pub fn on_brewless(&self) -> bool {
+        self.ops_secret.is_some() || !self.edge_secrets.is_empty() || self.release.is_some()
+    }
+
+    /// Whether a hostname is the test address of the environment: a name under one of the test
+    /// domains. Scaleway sends a request to a container only for names attached to it, so
+    /// nobody reaches this container with a test address Brewless did not give it.
+    #[must_use]
+    pub fn is_preview(&self, host: &str) -> bool {
+        let host = without_port(host).trim_end_matches('.').to_ascii_lowercase();
+
+        self.preview_domains.iter().any(|domain| {
+            host.strip_suffix(domain.as_str())
+                .is_some_and(|name| name.len() > 1 && name.ends_with('.'))
+        })
     }
 
     /// The section of the application being configured.
@@ -99,20 +132,45 @@ impl fmt::Debug for BrewlessConfig {
             .field("edge_hops", &self.edge_hops)
             .field("domains", &self.domains)
             .field("edge_cache", &self.edge_cache)
+            .field("preview_domains", &self.preview_domains)
             .finish()
     }
 }
 
+/// A variable as the container was given it, where set to nothing is not the same as not set.
+///
+/// The framework reads a variable that is set to nothing as one that is not set. Brewless
+/// writes `BREWLESS_EDGE_CACHE=` for "off", as the PHP package reads it, so when the framework
+/// has no value the process's own environment is asked whether the name is there at all.
+#[must_use]
+pub fn set_or_empty(env: &Env, key: &str) -> Option<String> {
+    env.get::<String>(key)
+        .or_else(|| std::env::var_os(key).map(|value| value.to_string_lossy().trim().to_owned()))
+}
+
 /// The application's own domains: `BREWLESS_DOMAINS`, or the host of `APP_URL`.
 #[must_use]
-pub fn domains(listed: Option<&str>, app_url: &str) -> Vec<String> {
-    let listed = listed.map_or_else(|| host_of(app_url).to_owned(), str::to_owned);
+pub fn domains(named: Option<&str>, app_url: &str) -> Vec<String> {
+    listed(named.unwrap_or_else(|| host_of(app_url)))
+}
 
-    listed
+/// Hostnames from a comma separated list, lower case, without dots around them.
+#[must_use]
+pub fn listed(names: &str) -> Vec<String> {
+    names
         .split(',')
         .map(|domain| domain.trim().trim_matches('.').to_ascii_lowercase())
         .filter(|domain| !domain.is_empty())
         .collect()
+}
+
+/// A `Host` without the port behind it.
+#[must_use]
+pub fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
+    }
 }
 
 /// The host of a URL, without scheme, port or path.
@@ -211,6 +269,39 @@ mod tests {
         assert_eq!(config.edge_hops, 2);
         assert_eq!(config.edge_cache, 3600);
         assert_eq!(config.domains, ["example.com"]);
+    }
+
+    #[test]
+    fn a_name_under_a_test_domain_is_the_test_address() {
+        let config = BrewlessConfig::from_env(&Env::from_iter([("APP_URL", "https://example.com")]), "");
+
+        assert_eq!(config.preview_domains, ["brewless.dev"]);
+        assert!(config.is_preview("acme-shop-test.brewless.dev"));
+        assert!(config.is_preview("Acme-Shop-Test.Brewless.dev.:443"));
+
+        for other in [
+            "brewless.dev",
+            ".brewless.dev",
+            "evilbrewless.dev",
+            "brewless.dev.evil.test",
+            "",
+        ] {
+            assert!(!config.is_preview(other), "{other}");
+        }
+
+        let own = BrewlessConfig::from_env(
+            &Env::from_iter([("BREWLESS_PREVIEW_DOMAINS", "Preview.test, x.dev")]),
+            "",
+        );
+        assert_eq!(own.preview_domains, ["preview.test", "x.dev"]);
+        assert!(own.is_preview("a.preview.test") && !own.is_preview("a.brewless.dev"));
+    }
+
+    #[test]
+    fn a_container_without_anything_of_brewless_is_not_on_brewless() {
+        assert!(!BrewlessConfig::from_env(&Env::from_iter([("APP_KEY", "")]), "").on_brewless());
+        assert!(BrewlessConfig::from_env(&Env::from_iter([("RELEASE", "12")]), "").on_brewless());
+        assert!(BrewlessConfig::from_env(&Env::from_iter([("BREWLESS_OPS_SECRET", "x")]), "").on_brewless());
     }
 
     #[test]

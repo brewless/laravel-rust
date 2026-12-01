@@ -4,7 +4,7 @@
 use brewless_laravel::{BrewlessServiceProvider, FromEdge, VisitorAddress};
 use laravel::Application;
 use laravel::config::Env;
-use laravel::http::{Json, Request};
+use laravel::http::{Json, Redirect, Request};
 use laravel::process;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
@@ -19,6 +19,8 @@ fn app(extra: &[(&str, &str)]) -> Application {
         ("BREWLESS_OPS_SECRET", "test-secret"),
         ("BREWLESS_EDGE_SECRET", "edge-secret"),
         ("BREWLESS_DOMAINS", "proef.example.test,other.example.org"),
+        // A connection that keeps nothing: the tests have no database.
+        ("QUEUE_CONNECTION", "sync"),
     ];
     vars.retain(|(key, _)| !extra.iter().any(|(replaced, _)| replaced == key));
     vars.extend(extra.iter().filter(|(_, value)| *value != "(unset)"));
@@ -32,6 +34,7 @@ fn app(extra: &[(&str, &str)]) -> Application {
             routing.api(|route| {
                 route.get("/hello", || async { "hello" });
                 route.get("/where", seen);
+                route.get("/away", || async { Redirect::to(laravel::url::to("/landed")) });
                 route.post("/echo", echo);
             });
             // The application's own route on the address a trigger posts to.
@@ -43,6 +46,37 @@ fn app(extra: &[(&str, &str)]) -> Application {
             routing.health("/up");
         })
         .create()
+}
+
+/// The same application, started the way `brewless_laravel::run` starts it.
+fn app_behind_edge(extra: &[(&str, &str)]) -> Application {
+    let app = app(extra);
+    brewless_laravel::behind_edge(&app);
+    app
+}
+
+const SCHEDULE_LIST: &str = r#"[{"expression":"0 * * * *","command":"app inspire","description":null,"next_due_date":"2026-12-01 23:00:00 +00:00","next_due_date_human":"in 5 minutes","timezone":"UTC","has_mutex":false,"repeat_seconds":null,"environments":[],"on_one_server":false},{"expression":"30 7 * * 1-5","command":"reports:send --weekly","description":"Send the weekly report","next_due_date":"2026-12-02 07:30:00 +00:00","next_due_date_human":"in 8 hours","timezone":"UTC","has_mutex":false,"repeat_seconds":null,"environments":["production"],"on_one_server":true}]"#;
+
+const FAILED_JOBS: &str = "ID                                    Queue             Job                 Failed at\n01a2337c-a30c-7364-9a05-5d9884ab548e  database:default  app::jobs::Explode  2026-12-01 21:04:11\n01a2337c-a54e-7a13-9690-fcd0747e20ab  database:mail     SendWelcome         2026-12-01 20:15:00\n";
+
+/// What the console commands the status asks print, without starting them.
+async fn fake_console(app: &Application, failed: &'static str) -> process::ProcessFake {
+    app.scope(async || {
+        process::fake()
+            .with("* queue:failed --no-interaction", failed)
+            .with("* schedule:list --json --no-interaction", format!("{SCHEDULE_LIST}\n"))
+            .with("* schedule:run --no-interaction", "No scheduled tasks are due.\n")
+            .with(
+                "* queue:work *",
+                "Processing jobs from `sync:default`. Press Ctrl+C to stop.\n",
+            )
+            .with(
+                "* queue:retry all --no-interaction",
+                "Failed job `01a2337c-a30c-7364-9a05-5d9884ab548e` retried.\n",
+            )
+            .prevent_stray_processes()
+    })
+    .await
 }
 
 /// The arguments a process got, and that it was this executable that was started.
@@ -68,6 +102,7 @@ async fn seen(request: Request) -> Json<Value> {
         "host": request.host(),
         "secure": request.is_secure(),
         "generated": laravel::url::to("/x"),
+        "ip": request.ip().to_string(),
         "from_edge": request.extension::<FromEdge>().is_some(),
         "visitor": request.extension::<VisitorAddress>().map(|visitor| visitor.0.to_string()),
         "forwarded_for": request.header("x-forwarded-for"),
@@ -117,20 +152,25 @@ async fn a_container_without_an_ops_secret_has_no_ops_routes() {
 
 #[tokio::test]
 async fn the_status_has_the_keys_of_the_php_package() {
-    let response = app(&[("RELEASE", "174")])
-        .get("/_ops/status")
-        .header("x-brewless-ops", "test-secret")
-        .await;
+    let app = app(&[("RELEASE", "174")]);
+    let _console = fake_console(&app, FAILED_JOBS).await;
+
+    let response = app.get("/_ops/status").header("x-brewless-ops", "test-secret").await;
 
     response.assert_ok().assert_json_fragment(json!({
         "ok": true,
         "release": "174",
-        "schedule_heartbeat": null,
-        "queue_heartbeat": null,
         "jobs_waiting": 0,
-        "jobs_failed": 0,
-        "failed": [],
-        "schedule": [],
+        "jobs_failed": 2,
+        "failed": [
+            { "id": "01a2337c-a30c-7364-9a05-5d9884ab548e", "name": "app::jobs::Explode", "queue": "default", "failed_at": "2026-12-01T21:04:11+00:00" },
+            { "id": "01a2337c-a54e-7a13-9690-fcd0747e20ab", "name": "SendWelcome", "queue": "mail", "failed_at": "2026-12-01T20:15:00+00:00" },
+        ],
+        "schedule": [
+            { "expression": "0 * * * *", "timezone": "UTC", "task": "inspire" },
+            { "expression": "30 7 * * 1-5", "timezone": "UTC", "task": "Send the weekly report" },
+        ],
+        "signed_jobs": false,
         "edge_secrets": 1,
         "package": "brewless-laravel",
         "package_version": brewless_laravel::VERSION,
@@ -142,14 +182,68 @@ async fn the_status_has_the_keys_of_the_php_package() {
             .as_str()
             .is_some_and(|now| now.ends_with("+00:00"))
     );
+    assert!(response.json().get("tasks").is_none());
     response.assert_header_missing("cache-control");
+}
+
+#[tokio::test]
+async fn jobs_on_a_queue_at_the_provider_keep_brewless_looking_in_every_minute() {
+    // Brewless calls the worker from the queue itself once the status names the schedule's
+    // moments; this package cannot take one job from such a call, so it leaves `schedule` out.
+    let app = app(&[
+        ("QUEUE_CONNECTION", "sqs"),
+        ("SQS_PREFIX", "https://sqs.mnq.fr-par.scaleway.com/project-1"),
+        ("SQS_QUEUE", "acme-shop-test"),
+    ]);
+    let _console = fake_console(&app, "No failed jobs found.\n").await;
+
+    let response = app.get("/_ops/status").header("x-brewless-ops", "test-secret").await;
+    let status = response.json();
+
+    response.assert_ok();
+    assert!(status.get("schedule").is_none(), "{status}");
+    assert_eq!(status["signed_jobs"], json!(false));
+    assert_eq!(status["tasks"][0]["expression"], json!("0 * * * *"));
+    assert_eq!(status["jobs_failed"], json!(0));
+    assert_eq!(status["failed"], json!([]));
+}
+
+#[tokio::test]
+async fn a_schedule_that_cannot_be_listed_is_left_out() {
+    let app = app(&[]);
+    let _console = app
+        .scope(async || {
+            process::fake()
+                .with("* queue:failed *", "No failed jobs found.\n")
+                .with(
+                    "* schedule:list *",
+                    process::result()
+                        .exit_code(1)
+                        .output("scheduled task `x` has no occurrence within four years\n"),
+                )
+        })
+        .await;
+
+    let status = app
+        .get("/_ops/status")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .json();
+
+    assert!(
+        status.get("schedule").is_none() && status.get("tasks").is_none(),
+        "{status}"
+    );
+    assert_eq!(status["ok"], json!(true));
 }
 
 #[tokio::test]
 async fn the_status_counts_the_edge_secrets_it_holds() {
     let count = async |extra: &[(&str, &str)]| {
-        app(extra)
-            .get("/_ops/status")
+        let app = app(extra);
+        let _console = fake_console(&app, "").await;
+
+        app.get("/_ops/status")
             .header("x-brewless-ops", "test-secret")
             .await
             .json()["edge_secrets"]
@@ -191,7 +285,7 @@ async fn release_commands_run_in_order_and_are_named_in_the_answer() {
     let processes = app
         .scope(async || {
             process::fake()
-                .with("* migrate --force --no-interaction", "   INFO  Nothing to migrate.\n")
+                .with("* migrate --force --no-interaction", "Nothing to migrate.\n")
                 .with("* db:seed --force --no-interaction", "seeded\n")
                 .prevent_stray_processes()
         })
@@ -206,7 +300,7 @@ async fn release_commands_run_in_order_and_are_named_in_the_answer() {
     response.assert_ok().assert_json_fragment(json!({
         "ok": true,
         "commands": {
-            "php artisan migrate --force": "   INFO  Nothing to migrate.\n",
+            "php artisan migrate --force": "Nothing to migrate.\n",
             "db:seed --force": "seeded\n",
         },
     }));
@@ -412,21 +506,43 @@ async fn a_command_that_never_ends_or_destroys_is_refused() {
 #[tokio::test]
 async fn a_trigger_names_its_task_in_the_body() {
     let app = app(&[]);
-    let nothing = json!({ "output": "", "seconds": 0.0 });
+    let processes = fake_console(&app, "").await;
+
+    let tick = app
+        .post("/")
+        .json(json!({ "secret": "test-secret", "task": "tick" }))
+        .await;
+    tick.assert_ok().assert_json_fragment(json!({
+        "ok": true,
+        "schedule": { "output": "No scheduled tasks are due.\n" },
+        "queue": { "output": "Processing jobs from `sync:default`. Press Ctrl+C to stop.\n" },
+    }));
+    assert!(tick.json()["schedule"]["seconds"].is_f64() && tick.json()["queue"]["seconds"].is_f64());
 
     app.post("/")
-        .json(json!({ "secret": "test-secret", "task": "tick" }))
+        .json(json!({ "secret": "test-secret", "task": "schedule" }))
         .await
         .assert_ok()
-        .assert_exact_json(json!({ "ok": true, "schedule": nothing, "queue": nothing }));
+        .assert_json_fragment(json!({ "ok": true, "output": "No scheduled tasks are due.\n" }));
+    app.post("/")
+        .json(json!({ "secret": "test-secret", "task": "queue", "queues": ["high", "default"] }))
+        .await
+        .assert_ok()
+        .assert_json_fragment(
+            json!({ "ok": true, "output": "Processing jobs from `sync:default`. Press Ctrl+C to stop.\n" }),
+        );
 
-    for task in ["schedule", "queue"] {
-        app.post("/")
-            .json(json!({ "secret": "test-secret", "task": task, "queues": ["default"] }))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "ok": true, "output": "", "seconds": 0.0 }));
-    }
+    // Plan first, then work what was planned; a call works the queue for 45 seconds at most.
+    let ran: Vec<String> = processes.ran().iter().map(arguments_of).collect();
+    assert_eq!(
+        ran,
+        [
+            "schedule:run --no-interaction",
+            "queue:work --stop-when-empty --max-time=45 --no-interaction",
+            "schedule:run --no-interaction",
+            "queue:work --stop-when-empty --max-time=45 --queue=high,default --no-interaction",
+        ]
+    );
 
     app.post("/")
         .json(json!({ "secret": "test-secret", "task": "dance" }))
@@ -439,6 +555,74 @@ async fn a_trigger_names_its_task_in_the_body() {
         .await
         .assert_status(422)
         .assert_exact_json(json!({ "ok": false, "error": "Name the queues as a list of names." }));
+}
+
+#[tokio::test]
+async fn the_schedule_and_the_queue_have_routes_of_their_own() {
+    let app = app(&[]);
+    let processes = fake_console(&app, FAILED_JOBS).await;
+
+    app.post("/_ops/schedule")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .assert_ok()
+        .assert_json_fragment(json!({ "ok": true, "output": "No scheduled tasks are due.\n" }));
+    app.post("/_ops/queue")
+        .header("x-brewless-ops", "test-secret")
+        .json(json!({ "queues": ["mail"] }))
+        .await
+        .assert_ok()
+        .assert_json_fragment(
+            json!({ "ok": true, "output": "Processing jobs from `sync:default`. Press Ctrl+C to stop.\n" }),
+        );
+    app.post("/_ops/queue")
+        .header("x-brewless-ops", "test-secret")
+        .json(json!({ "queues": "mail" }))
+        .await
+        .assert_status(422);
+    app.post("/_ops/queue/retry")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "ok": true, "retried": 2 }));
+
+    let ran: Vec<String> = processes.ran().iter().map(arguments_of).collect();
+    assert_eq!(
+        ran,
+        [
+            "schedule:run --no-interaction",
+            "queue:work --stop-when-empty --max-time=45 --queue=mail --no-interaction",
+            "queue:failed --no-interaction",
+            "queue:retry all --no-interaction",
+        ]
+    );
+
+    // Both leave their sign of life for the status.
+    let status = app
+        .get("/_ops/status")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .json();
+    for beat in ["schedule_heartbeat", "queue_heartbeat"] {
+        assert!(
+            status[beat].as_str().is_some_and(|moment| moment.ends_with("+00:00")),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nothing_failed_means_nothing_is_retried() {
+    let app = app(&[]);
+    let processes = fake_console(&app, "No failed jobs found.\n").await;
+
+    app.post("/_ops/queue/retry")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "ok": true, "retried": 0 }));
+
+    assert_eq!(processes.ran().len(), 1);
 }
 
 #[tokio::test]
@@ -467,7 +651,8 @@ async fn a_post_without_the_secret_is_the_applications_own() {
         .json(json!({ "secret": "wrong" }))
         .await
         .assert_status(404);
-    app.post("/_ops/schedule")
+    app.post("/_ops/schedule").await.assert_status(404);
+    app.get("/_ops/schedule")
         .header("x-brewless-ops", "test-secret")
         .await
         .assert_status(404);
@@ -518,17 +703,18 @@ async fn nobody_else_is_believed() {
             .get("/api/where")
             .header("host", CONTAINER)
             .header("cdn-host", "proef.example.test")
-            .header("x-forwarded-for", "203.0.113.7");
+            .header("x-forwarded-for", "1.2.3.4, 203.0.113.7, 100.96.2.162");
         if let Some(secret) = secret {
             request = request.header("x-brewless-edge", secret);
         }
 
         // The container's own address is HTTPS for the visitor; the hostname stays what it was.
+        // The address is the one the provider's front end saw, never one written in front of it.
         request.await.assert_ok().assert_json_fragment(json!({
             "url": format!("https://{CONTAINER}/api/where"),
             "from_edge": false,
-            "visitor": null,
-            "forwarded_for": null,
+            "visitor": "203.0.113.7",
+            "forwarded_for": "203.0.113.7",
             "edge_secret_left": false,
         }));
     }
@@ -541,6 +727,241 @@ async fn nobody_else_is_believed() {
         .await
         .assert_ok()
         .assert_json_fragment(json!({ "host": CONTAINER, "from_edge": true }));
+}
+
+/// A request as Scaleway hands it to the container: from its proxy on 127.0.0.1, with the
+/// addresses of its own network behind the ones the edge wrote.
+const THROUGH_EDGE: &str = "203.0.113.7, 198.51.100.20, 100.96.2.162, 100.96.34.92";
+
+#[tokio::test]
+async fn behind_the_edge_generated_urls_redirects_and_the_address_follow_the_visitor() {
+    let app = app_behind_edge(&[]);
+
+    let through_edge = || {
+        app.get("/api/where")
+            .header("host", CONTAINER)
+            .header("cdn-host", "proef.example.test")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", THROUGH_EDGE)
+            .header("x-brewless-edge", "edge-secret")
+    };
+
+    through_edge().await.assert_ok().assert_json_fragment(json!({
+        "url": "https://proef.example.test/api/where",
+        "generated": "https://proef.example.test/x",
+        "ip": "203.0.113.7",
+        "visitor": "203.0.113.7",
+        "from_edge": true,
+        "edge_secret_left": false,
+    }));
+
+    app.get("/api/away")
+        .header("host", CONTAINER)
+        .header("cdn-host", "proef.example.test")
+        .header("x-forwarded-for", THROUGH_EDGE)
+        .header("x-brewless-edge", "edge-secret")
+        .await
+        .assert_header("location", "https://proef.example.test/landed");
+
+    // What a visitor writes in front of the edge's own entries is not the visitor.
+    through_edge()
+        .header("x-forwarded-for", format!("1.2.3.4, {THROUGH_EDGE}"))
+        .await
+        .assert_json_fragment(json!({ "ip": "203.0.113.7" }));
+}
+
+#[tokio::test]
+async fn behind_the_edge_a_request_keeps_its_body_and_the_ops_routes_keep_working() {
+    let app = app_behind_edge(&[]);
+    let _console = fake_console(&app, "").await;
+
+    // The second pass through the application hands the body on unread.
+    app.post("/api/echo")
+        .header("host", CONTAINER)
+        .header("cdn-host", "proef.example.test")
+        .header("x-forwarded-for", THROUGH_EDGE)
+        .header("x-brewless-edge", "edge-secret")
+        .json(json!({ "kept": "whole" }))
+        .await
+        .assert_ok()
+        .assert_see(r#"{"kept":"whole"}"#);
+
+    // Brewless calls the container itself, as Scaleway hands it over: no edge, no edge secret.
+    app.post("/")
+        .header("host", CONTAINER)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "198.51.100.9, 100.96.2.162, 100.96.34.92")
+        .json(json!({ "secret": "test-secret", "task": "schedule" }))
+        .await
+        .assert_ok()
+        .assert_json_fragment(json!({ "ok": true, "output": "No scheduled tasks are due.\n" }));
+    app.get("/up").header("host", CONTAINER).await.assert_ok();
+}
+
+#[tokio::test]
+async fn behind_the_edge_nothing_is_believed_without_the_secret() {
+    let app = app_behind_edge(&[]);
+
+    for secret in [None, Some("wrong")] {
+        let mut request = app
+            .get("/api/where")
+            .header("host", CONTAINER)
+            .header("cdn-host", "proef.example.test")
+            .header("x-forwarded-host", "evil.example.net")
+            .header("x-forwarded-proto", "http")
+            .header("forwarded", "host=evil.example.net;proto=http")
+            .header("x-forwarded-for", "9.9.9.9, 203.0.113.99, 100.96.2.162, 100.96.34.92");
+        if let Some(secret) = secret {
+            request = request.header("x-brewless-edge", secret);
+        }
+
+        // The container's own address, over HTTPS, and whoever connected to the provider.
+        request.await.assert_ok().assert_json_fragment(json!({
+            "url": format!("https://{CONTAINER}/api/where"),
+            "generated": format!("https://{CONTAINER}/x"),
+            "ip": "203.0.113.99",
+            "from_edge": false,
+        }));
+    }
+
+    app.get("/api/away")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "evil.example.net")
+        .await
+        .assert_header("location", &format!("https://{CONTAINER}/landed"));
+}
+
+#[tokio::test]
+async fn without_the_router_a_forged_hostname_is_refused() {
+    // The provider alone: the framework read the forwarded headers before anything could check
+    // them, so a hostname nobody vouched for is not served at all.
+    let app = app(&[]);
+
+    app.get("/api/where")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "evil.example.net")
+        .await
+        .assert_status(400);
+    app.get("/api/away")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "evil.example.net")
+        .header("x-brewless-edge", "wrong")
+        .await
+        .assert_status(400);
+
+    // Through the edge, a hostname a visitor slipped in next to the edge's own is refused too.
+    app.get("/api/where")
+        .header("host", CONTAINER)
+        .header("cdn-host", "proef.example.test")
+        .header("x-forwarded-host", "evil.example.net")
+        .header("x-brewless-edge", "edge-secret")
+        .await
+        .assert_status(400);
+
+    // The same name as the request's own is no forgery.
+    app.get("/api/where")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", CONTAINER)
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn without_the_router_the_edge_can_name_the_host_as_a_proxy_does() {
+    // What Brewless can make the edge send: X-Forwarded-Host next to (or instead of) Cdn-Host.
+    let app = app(&[]);
+
+    let response = app
+        .get("/api/where")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "proef.example.test")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", THROUGH_EDGE)
+        .header("x-brewless-edge", "edge-secret")
+        .await;
+
+    // The hostname and scheme are right everywhere. The address the framework picked is the
+    // last proxy outside the container's network; the visitor is offered next to it.
+    response.assert_ok().assert_json_fragment(json!({
+        "url": "https://proef.example.test/api/where",
+        "generated": "https://proef.example.test/x",
+        "ip": "198.51.100.20",
+        "visitor": "203.0.113.7",
+    }));
+
+    app.get("/api/away")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "proef.example.test")
+        .header("x-forwarded-proto", "https")
+        .header("x-brewless-edge", "edge-secret")
+        .await
+        .assert_header("location", "https://proef.example.test/landed");
+}
+
+#[tokio::test]
+async fn the_test_address_is_answered_over_https_and_kept_out_of_search_engines() {
+    let app = app_behind_edge(&[]);
+    let preview = "acme-shop-test.brewless.dev";
+
+    app.get("/api/where")
+        .header("host", preview)
+        .header("x-forwarded-for", "203.0.113.7, 100.96.2.162")
+        .await
+        .assert_ok()
+        .assert_header("x-robots-tag", "noindex, nofollow")
+        .assert_json_fragment(json!({
+            "url": format!("https://{preview}/api/where"),
+            "generated": format!("https://{preview}/x"),
+            "ip": "203.0.113.7",
+            "from_edge": false,
+        }));
+
+    app.get("/robots.txt")
+        .header("host", preview)
+        .await
+        .assert_ok()
+        .assert_header("x-robots-tag", "noindex, nofollow")
+        .assert_see("Disallow: /");
+
+    // The application's own domains are not kept out.
+    app.get("/api/hello")
+        .header("host", "proef.example.test")
+        .await
+        .assert_ok()
+        .assert_header_missing("x-robots-tag");
+    app.get("/api/hello")
+        .header("host", "evil.brewless.dev.example.net")
+        .await
+        .assert_status(400);
+
+    let other = app_behind_edge(&[("BREWLESS_PREVIEW_DOMAINS", "preview.example.test")]);
+    other.get("/api/hello").header("host", preview).await.assert_status(400);
+    other
+        .get("/api/hello")
+        .header("host", "x.preview.example.test")
+        .await
+        .assert_ok()
+        .assert_header("x-robots-tag", "noindex, nofollow");
+}
+
+#[tokio::test]
+async fn off_brewless_the_applications_own_proxies_stay() {
+    // No secret and no release: a developer's machine. Nothing is trusted on the package's word.
+    let app = app(&[
+        ("BREWLESS_OPS_SECRET", "(unset)"),
+        ("BREWLESS_EDGE_SECRET", "(unset)"),
+        ("APP_ENV", "local"),
+    ]);
+
+    app.get("/api/where")
+        .header("host", "proef.example.test")
+        .header("x-forwarded-host", "evil.example.net")
+        .header("x-forwarded-for", "9.9.9.9")
+        .await
+        .assert_ok()
+        .assert_json_fragment(
+            json!({ "generated": "http://proef.example.test/x", "ip": "127.0.0.1", "visitor": null }),
+        );
 }
 
 #[tokio::test]
@@ -560,6 +981,10 @@ async fn a_host_that_is_not_the_applications_is_refused_by_the_framework() {
         .await
         .assert_ok();
     app.get("/api/hello").header("host", CONTAINER).await.assert_ok();
+    app.get("/api/hello")
+        .header("host", "x1.functions.fnc.it-mil.scw.cloud")
+        .await
+        .assert_ok();
     app.get("/up").header("host", "evil.example.net").await.assert_ok();
 }
 
@@ -614,10 +1039,45 @@ async fn the_edge_cache_takes_its_seconds_from_the_environment() {
             .assert_ok()
             .assert_header_missing("cache-control");
     }
+}
 
-    // The framework reads a variable that is set to nothing as one that is not set.
-    app(&[("BREWLESS_EDGE_CACHE", "")])
-        .get("/hello")
-        .await
-        .assert_header("cache-control", "public, max-age=0, s-maxage=3600");
+#[tokio::test]
+async fn the_queue_at_scaleway_gets_its_own_key() {
+    use laravel::config::queue::ConnectionConfig;
+
+    let app = app(&[
+        ("AWS_ACCESS_KEY_ID", "files-key"),
+        ("AWS_SECRET_ACCESS_KEY", "files-secret"),
+        ("AWS_DEFAULT_REGION", "fr-par"),
+        ("SQS_ACCESS_KEY_ID", "queue-key"),
+        ("SQS_SECRET_ACCESS_KEY", "queue-secret"),
+        ("SQS_ENDPOINT", "https://sqs.mnq.fr-par.scaleway.com"),
+    ]);
+
+    let Some(ConnectionConfig::Sqs(sqs)) = app.config().queue.connections.get("sqs") else {
+        panic!("the sqs connection uses the sqs driver");
+    };
+    assert_eq!(sqs.credentials.as_ref().map(|key| key.key.as_str()), Some("queue-key"));
+    assert_eq!(sqs.endpoint.as_deref(), Some("https://sqs.mnq.fr-par.scaleway.com"));
+}
+
+#[cfg(feature = "mail")]
+#[tokio::test]
+async fn the_variables_of_transactional_email_start_an_application() {
+    use laravel::config::mail::MailerConfig;
+
+    let app = app(&[
+        ("MAIL_MAILER", "smtp"),
+        ("MAIL_HOST", "smtp.tem.scaleway.com"),
+        ("MAIL_PORT", "587"),
+        ("MAIL_USERNAME", "project-id"),
+        ("MAIL_PASSWORD", "secret-key"),
+    ]);
+
+    assert_eq!(app.config().mail.default, "smtp");
+    assert!(matches!(
+        app.config().mail.mailers.get("smtp"),
+        Some(MailerConfig::Custom(_))
+    ));
+    app.get("/api/hello").header("host", CONTAINER).await.assert_ok();
 }
