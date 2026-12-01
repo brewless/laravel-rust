@@ -1081,3 +1081,202 @@ async fn the_variables_of_transactional_email_start_an_application() {
     ));
     app.get("/api/hello").header("host", CONTAINER).await.assert_ok();
 }
+
+#[cfg(feature = "sqs")]
+mod signed_jobs {
+    use super::*;
+    use brewless_laravel::signature::{Envelope, SigningKey};
+
+    const APP_KEY: &str = "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=";
+    const JOB: &str = r#"{"version":1,"id":"01a2337c-a30c-7364-9a05-5d9884ab548e","job":"app::jobs::Send","display_name":"Send","data":{},"dispatched_at":1764630000}"#;
+
+    /// An application whose jobs wait on a queue Brewless gave it.
+    fn signing(extra: &[(&str, &str)]) -> Application {
+        let mut vars = vec![
+            ("APP_KEY", APP_KEY),
+            ("CACHE_STORE", "memory"),
+            ("QUEUE_CONNECTION", "sqs"),
+            ("AWS_DEFAULT_REGION", "fr-par"),
+            ("SQS_ACCESS_KEY_ID", "queue-key"),
+            ("SQS_SECRET_ACCESS_KEY", "queue-secret"),
+            ("SQS_ENDPOINT", "https://sqs.mnq.fr-par.scaleway.com"),
+            ("SQS_PREFIX", "https://sqs.mnq.fr-par.scaleway.com/project-1"),
+            ("SQS_QUEUE", "acme-shop-test"),
+        ];
+        vars.retain(|(key, _)| !extra.iter().any(|(replaced, _)| replaced == key));
+        vars.extend(extra);
+
+        app(&vars)
+    }
+
+    fn signed(attempts: u32) -> Envelope {
+        let moment = brewless_laravel::signature::now();
+
+        Envelope::new(JOB.to_owned(), "acme-shop-test", attempts).stamp(&SigningKey::derive(APP_KEY).unwrap(), moment)
+    }
+
+    fn workers(processes: &process::ProcessFake) -> Vec<String> {
+        processes
+            .ran()
+            .iter()
+            .map(arguments_of)
+            .filter(|arguments| arguments.starts_with("queue:work"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_signing_driver_stands_in_under_the_same_connection_name() {
+        use laravel::config::queue::ConnectionConfig;
+
+        let app = signing(&[]);
+        let Some(ConnectionConfig::Custom(connection)) = app.config().queue.connections.get("sqs") else {
+            panic!("the sqs connection signs its jobs");
+        };
+
+        assert_eq!(connection.driver, "brewless-sqs");
+        assert_eq!(connection.queue, "acme-shop-test");
+        assert_eq!(app.config().queue.default, "sqs");
+        // Nothing of the queue's key or the signing key is printed.
+        let printed = format!("{:?}", app.config().queue);
+        assert!(!printed.contains("queue-secret") && !printed.contains("c2Vj"), "{printed}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_signed_without_an_application_key_a_given_queue_or_when_switched_off() {
+        use laravel::config::queue::ConnectionConfig;
+
+        for extra in [
+            [("APP_KEY", "")],
+            [("SQS_ENDPOINT", "")],
+            [("BREWLESS_SIGNED_JOBS", "false")],
+            [("SQS_QUEUE", "acme-shop-test.fifo")],
+        ] {
+            let app = signing(&extra);
+
+            assert!(
+                matches!(app.config().queue.connections.get("sqs"), Some(ConnectionConfig::Sqs(_))),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_that_signs_names_its_schedule_and_first_works_what_was_left() {
+        let app = signing(&[]);
+        let processes = fake_console(&app, "No failed jobs found.\n").await;
+
+        for _ in 0..2 {
+            let response = app.get("/_ops/status").header("x-brewless-ops", "test-secret").await;
+            let status = response.json();
+
+            response.assert_ok();
+            assert_eq!(status["signed_jobs"], json!(true));
+            assert_eq!(status["schedule"][0], json!({ "expression": "0 * * * *", "timezone": "UTC", "task": "inspire" }));
+            assert!(status.get("tasks").is_none(), "{status}");
+            assert_eq!(status["jobs_waiting"], json!(0));
+        }
+
+        // Once per container: jobs of a release that did not sign yet are read from the queue itself.
+        assert_eq!(workers(&processes), ["queue:work --stop-when-empty --max-time=10 --no-interaction"]);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_job_runs_once_with_a_worker_of_its_own() {
+        let app = signing(&[]);
+        let processes = fake_console(&app, "").await;
+        let message = signed(0).write();
+
+        let first = app.post("/").header("content-type", "application/json").body(message.clone()).await;
+        first.assert_ok().assert_json_fragment(json!({ "ok": true, "job": "Send", "state": "done" }));
+        assert!(first.json()["seconds"].is_f64());
+
+        // The provider delivering it again, or someone posting what they saw.
+        app.post("/")
+            .header("content-type", "text/plain")
+            .body(message)
+            .await
+            .assert_ok()
+            .assert_json(json!({ "ok": false, "dropped": true }));
+
+        // A job that went back on its queue is signed again and is a delivery of its own.
+        app.post("/")
+            .body(signed(1).write())
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "state": "done" }));
+
+        assert_eq!(
+            workers(&processes),
+            [
+                "queue:work --stop-when-empty --queue=acme-shop-test --no-interaction",
+                "queue:work --stop-when-empty --queue=acme-shop-test --no-interaction",
+            ]
+        );
+        assert!(processes.ran()[0].env("BREWLESS_QUEUE_DELIVERY").is_some(), "the worker is handed the message");
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_signature_does_not_hold_is_answered_and_never_run() {
+        let app = signing(&[]);
+        let processes = fake_console(&app, "").await;
+        let tampered = Envelope { payload: JOB.replace("Send", "Wipe"), ..signed(0) };
+        let another = Envelope::new(JOB.to_owned(), "acme-shop-test", 0)
+            .stamp(&SigningKey::derive("base64:another-key").unwrap(), brewless_laravel::signature::now());
+        let old = Envelope::new(JOB.to_owned(), "acme-shop-test", 0)
+            .stamp(&SigningKey::derive(APP_KEY).unwrap(), brewless_laravel::signature::now() - 3700);
+        // What a release that did not sign yet left on the queue, as the framework's own driver wrote it.
+        let unsigned = json!({ "payload": JOB }).to_string();
+
+        for message in [tampered.write(), another.write(), old.write(), unsigned] {
+            app.post("/")
+                .body(message)
+                .await
+                .assert_ok()
+                .assert_json(json!({ "ok": false, "dropped": true }));
+        }
+
+        assert_eq!(workers(&processes), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_job_signed_with_a_key_from_before_a_rotation_still_runs() {
+        let app = signing(&[("APP_KEY", "base64:the-new-key"), ("APP_PREVIOUS_KEYS", APP_KEY)]);
+        let _console = fake_console(&app, "").await;
+
+        app.post("/")
+            .body(signed(0).write())
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "state": "done" }));
+    }
+
+    #[tokio::test]
+    async fn the_web_container_takes_no_deliveries_and_a_trigger_keeps_its_tasks() {
+        // No ops secret: the container that serves visitors. The post is the application's own.
+        let web = signing(&[("BREWLESS_OPS_SECRET", "")]);
+        let message = signed(0).write();
+        web.post("/").body(message.clone()).await.assert_ok().assert_see("brewless_signature");
+
+        let worker = signing(&[]);
+        let _console = fake_console(&worker, "").await;
+        worker
+            .post("/")
+            .json(json!({ "secret": "test-secret", "task": "schedule" }))
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "output": "No scheduled tasks are due.\n" }));
+    }
+}
+
+#[tokio::test]
+async fn a_job_delivered_to_an_application_that_does_not_sign_is_dropped() {
+    let app = app(&[]);
+    let processes = fake_console(&app, "").await;
+
+    app.post("/")
+        .body(json!({ "payload": "{\"id\":\"1\",\"job\":\"app::jobs::Send\"}", "brewless_signature": "0".repeat(64) }).to_string())
+        .await
+        .assert_ok()
+        .assert_json(json!({ "ok": false, "dropped": true }));
+    processes.assert_nothing_ran();
+}

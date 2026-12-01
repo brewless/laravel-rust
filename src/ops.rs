@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 use crate::cache::is_ops_path;
 use crate::config::{BrewlessConfig, OPS_SECRET_HEADER, QUEUE_SECONDS};
 use crate::runtime::{self, Failed, Ran};
-use crate::{heartbeat, queue, secret};
+use crate::signature::{self, Envelope};
+use crate::{delivery, heartbeat, queue, secret};
 
 /// The global middleware that answers the ops routes.
 #[derive(Debug, Clone)]
@@ -50,7 +51,9 @@ impl Middleware for OpsRoutes {
         let in_header = request.header(OPS_SECRET_HEADER).map(str::to_owned);
         let mut body = Value::Null;
 
-        if post && (in_header.is_some() || !trigger || is_json(&request)) {
+        // A queue trigger of the provider posts the message as it stands on the queue; what content
+        // type it names is the provider's own affair, so only a form is left unread.
+        if post && (in_header.is_some() || !trigger || !is_form(&request)) {
             if request.load_input().await.is_err() {
                 return Ok(next.run(request).await);
             }
@@ -61,6 +64,32 @@ impl Middleware for OpsRoutes {
         }
 
         let given = in_header.or_else(|| body.get("secret").and_then(Value::as_str).map(str::to_owned));
+
+        // A job the provider's queue trigger delivers carries no secret of ours, only the signature
+        // this application put on it. One whose signature does not hold is answered, not run.
+        if trigger && given.is_none() {
+            let message = request.content().map(|bytes| bytes.to_vec()).unwrap_or_default();
+
+            if let Some(envelope) = Envelope::read(&message) {
+                let config = laravel::config();
+                let keys = signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
+                let keys = if queue::signs_jobs(&config) { keys } else { Vec::new() };
+                let (status, body) = delivery::receive(&message, &envelope, &keys).await;
+
+                return Ok(answer(status, body));
+            }
+
+            // Neither a task nor a job: the application's own. Said once in the log of a container
+            // that takes ops calls, because a trigger whose message cannot be read would keep coming.
+            if body.get("task").is_none() && !message.is_empty() {
+                tracing::debug!(
+                    target: "brewless",
+                    bytes = message.len(),
+                    content_type = request.header(header::CONTENT_TYPE).unwrap_or(""),
+                    "brewless: a post to / without a secret is not a job and goes to the application"
+                );
+            }
+        }
 
         if !given.is_some_and(|given| secret::same(secret, &given)) {
             return Ok(next.run(request).await);
@@ -86,10 +115,12 @@ impl Middleware for OpsRoutes {
     }
 }
 
-fn is_json(request: &Request) -> bool {
-    request
-        .header(header::CONTENT_TYPE)
-        .is_some_and(|kind| kind.to_ascii_lowercase().contains("json"))
+fn is_form(request: &Request) -> bool {
+    request.header(header::CONTENT_TYPE).is_some_and(|kind| {
+        let kind = kind.to_ascii_lowercase();
+
+        kind.starts_with("multipart/") || kind.starts_with("application/x-www-form-urlencoded")
+    })
 }
 
 fn answer(status: u16, body: Value) -> Response {
@@ -332,11 +363,17 @@ async fn retry_failed() -> Result<Value, Failed> {
 /// `edge_secrets` says how many edge secrets this container holds, never which: one normally,
 /// two while Brewless is replacing it.
 ///
-/// `signed_jobs` is `false`: the framework cannot be handed one job to run, so a queue at the
-/// provider cannot deliver jobs one by one. While the application's jobs wait on such a queue
-/// (`sqs`) the `schedule` key is left out, as a version of the PHP package that does not sign
-/// leaves it out, and Brewless keeps looking in every minute. The moments are then listed under
-/// `tasks`.
+/// `signed_jobs` says whether the application signs the jobs it queues (the Cargo feature `sqs`
+/// with a queue Brewless gave). Then a queue at the provider may deliver them one by one, and the
+/// `schedule` names the moments the scheduler has to be called. An application whose jobs wait on
+/// such a queue without being signed leaves `schedule` out, as a version of the PHP package that
+/// does not sign leaves it out, so Brewless keeps looking in every minute; the moments are then
+/// listed under `tasks`.
+///
+/// Brewless asks for the status right before it lets the queue call the worker. The first time a
+/// container that signs is asked, it works what waits on the queue itself, with the queue's own
+/// key: jobs a release that did not sign yet left there would be dropped once the queue delivers
+/// them, because they carry no signature.
 async fn status(config: &BrewlessConfig) -> Response {
     let failed = match runtime::run("queue:failed").await {
         Ok(ran) => runtime::failed_jobs(&ran.output),
@@ -353,7 +390,12 @@ async fn status(config: &BrewlessConfig) -> Response {
             None
         }
     };
-    let on_provider_queue = queue::default_driver(&laravel::config()) == "sqs";
+    let signs = queue::signs_jobs(&laravel::config());
+    let on_provider_queue = queue::waits_unsigned_at_provider(&laravel::config());
+
+    if signs {
+        work_what_was_left().await;
+    }
 
     let mut body = json!({
         "ok": true,
@@ -363,7 +405,7 @@ async fn status(config: &BrewlessConfig) -> Response {
         "jobs_waiting": queue::waiting().await.unwrap_or(0),
         "jobs_failed": failed.len(),
         "failed": failed.iter().take(20).map(runtime::FailedJob::to_json).collect::<Vec<_>>(),
-        "signed_jobs": false,
+        "signed_jobs": signs,
         "edge_secrets": config.edge_secrets.len(),
         "now": runtime::now(),
         "package": env!("CARGO_PKG_NAME"),
@@ -381,6 +423,23 @@ async fn status(config: &BrewlessConfig) -> Response {
 
     answer(200, body)
 }
+
+/// Work what waits on the queue, once per container: see [`status`]. Short, because the caller
+/// waits half a minute at most; what is left after it is delivered as it comes.
+async fn work_what_was_left() {
+    static WORKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    if WORKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
+    if let Err(error) = runtime::run(&runtime::queue_work(None, LEFT_SECONDS)).await {
+        report(error);
+    }
+}
+
+/// How long the worker may take for what an earlier release left on the queue, in seconds.
+const LEFT_SECONDS: u64 = 10;
 
 /// `POST /` with the secret in the body: a trigger of the provider posts its JSON arguments to
 /// the root of the container and cannot choose a path, so the task is named in the body.

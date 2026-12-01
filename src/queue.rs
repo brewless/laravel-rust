@@ -28,6 +28,58 @@ pub fn configure(config: &mut Config, env: &Env) {
     if let Some(region) = text("SQS_REGION") {
         sqs.region = Some(region);
     }
+
+    #[cfg(feature = "sqs")]
+    sign(config, env);
+}
+
+/// Put the signing driver in the place of the framework's own, under the same connection name,
+/// for the queue Brewless gave the application (`SQS_ENDPOINT`). Not without an application key
+/// (nothing could be signed), not for a FIFO queue (the framework's driver groups its messages)
+/// and not with `BREWLESS_SIGNED_JOBS=false`.
+#[cfg(feature = "sqs")]
+fn sign(config: &mut Config, env: &Env) {
+    let text = |key: &str| env.get::<String>(key).filter(|value| !value.is_empty());
+    let off = text("BREWLESS_SIGNED_JOBS").is_some_and(|value| matches!(value.trim(), "false" | "0" | "off" | "no"));
+    let keys = crate::signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
+    let Some(ConnectionConfig::Sqs(sqs)) = config.queue.connections.get("sqs").cloned() else {
+        return;
+    };
+
+    if off || keys.is_empty() || text("SQS_ENDPOINT").is_none() || sqs.queue.ends_with(".fifo") {
+        return;
+    }
+
+    let connection = ConnectionConfig::custom(crate::sqs::DRIVER)
+        .queue(sqs.queue.clone())
+        .settings(crate::sqs::Settings { sqs, keys });
+
+    config.queue.connections.insert("sqs".to_owned(), connection.into());
+}
+
+/// Register the driver the signed connection uses.
+#[cfg(feature = "sqs")]
+pub fn register(app: &mut laravel::container::Registrar) {
+    app.queue().extend(crate::sqs::DRIVER, async |_app, connection| {
+        crate::sqs::SignedSqs::connect(connection.settings::<crate::sqs::Settings>()?).await
+    });
+}
+
+/// The name of the signing driver, whether or not it is compiled in.
+pub const SIGNED_DRIVER: &str = "brewless-sqs";
+
+/// Does the application sign the jobs it queues? Then the queue at the provider may deliver
+/// them to the worker one by one.
+#[must_use]
+pub fn signs_jobs(config: &Config) -> bool {
+    default_driver(config) == SIGNED_DRIVER
+}
+
+/// Do the application's jobs wait on a queue at the provider that cannot deliver them, because
+/// they are not signed?
+#[must_use]
+pub fn waits_unsigned_at_provider(config: &Config) -> bool {
+    default_driver(config) == "sqs"
 }
 
 /// The driver of the connection jobs go to when they name none: `database`, `sqs`, `sync`, ...
@@ -68,8 +120,11 @@ pub async fn waiting() -> Option<u64> {
 /// itself, which has no endpoint of its own or one at `amazonaws.com`, answers it.
 #[must_use]
 pub fn can_count(settings: &ConnectionConfig) -> bool {
-    let ConnectionConfig::Sqs(sqs) = settings else {
-        return true;
+    let sqs = match settings {
+        ConnectionConfig::Sqs(sqs) => sqs,
+        // The signing driver stands in for a queue Brewless gave: at Scaleway.
+        ConnectionConfig::Custom(custom) => return custom.driver != SIGNED_DRIVER,
+        _ => return true,
     };
 
     sqs.endpoint

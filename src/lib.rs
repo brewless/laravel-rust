@@ -31,7 +31,10 @@
 
 pub mod cache;
 pub mod config;
+pub mod delivery;
 pub mod edge;
+#[cfg(feature = "s3")]
+pub mod files;
 pub mod heartbeat;
 #[cfg(feature = "mail")]
 pub mod mail;
@@ -40,6 +43,9 @@ pub mod preview;
 pub mod queue;
 pub mod runtime;
 pub mod secret;
+pub mod signature;
+#[cfg(feature = "sqs")]
+pub mod sqs;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -85,6 +91,8 @@ impl ServiceProvider for BrewlessServiceProvider {
 
         #[cfg(feature = "mail")]
         mail::register(app);
+        #[cfg(feature = "sqs")]
+        queue::register(app);
 
         let middleware = app.middleware();
 

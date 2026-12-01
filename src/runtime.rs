@@ -166,6 +166,15 @@ pub fn arguments(command: &str) -> Result<Vec<String>, SplitError> {
 /// Fails when the line does not split, when the executable cannot be started and when the
 /// command takes longer than an ops request may.
 pub async fn run(command: &str) -> Result<Ran, Failed> {
+    run_with(command, &[]).await
+}
+
+/// Run one console command with variables of its own next to the container's.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with(command: &str, variables: &[(&str, &std::ffi::OsStr)]) -> Result<Ran, Failed> {
     let arguments = arguments(command).map_err(Failed::Split)?;
     let executable = std::env::current_exe().map_err(|error| Failed::Process(laravel::Error::from(error)))?;
 
@@ -176,6 +185,7 @@ pub async fn run(command: &str) -> Result<Ran, Failed> {
     line.extend(arguments.into_iter().map(Into::into));
 
     let result = Process::new(line)
+        .envs(variables.iter().map(|(name, value)| (std::ffi::OsString::from(name), value.to_os_string())))
         .timeout(i64::try_from(OPS_TIME_LIMIT).unwrap_or(900).seconds())
         .quietly()
         .on_output(move |output| {
