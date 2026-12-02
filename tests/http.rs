@@ -1,7 +1,7 @@
 //! The package as a request meets it: an application in production mode with the provider
 //! registered, without a database.
 
-use brewless_laravel::{BrewlessServiceProvider, FromEdge, VisitorAddress};
+use brewless_laravel::{BrewlessServiceProvider, FromEdge, FromOps, VisitorAddress};
 use laravel::Application;
 use laravel::config::Env;
 use laravel::http::{Json, Redirect, Request};
@@ -40,6 +40,8 @@ fn app(extra: &[(&str, &str)]) -> Application {
             // The application's own route on the address a trigger posts to.
             routing.routes(|route| {
                 route.post("/", echo);
+                // A route of the application's own under the ops address.
+                route.post("/_ops/malware", asked_by);
                 route.get("/hello", || async { "hello" });
                 route.get("/private", || async { ([("cache-control", "private")], "mine") });
             });
@@ -93,6 +95,14 @@ fn arguments_of(invocation: &process::Invocation) -> String {
 
 async fn echo(request: Request) -> String {
     String::from_utf8_lossy(request.content().map_or(&[][..], |bytes| &bytes[..])).into_owned()
+}
+
+/// Who the application sees asking on an ops route of its own.
+async fn asked_by(request: Request) -> Json<Value> {
+    Json(json!({
+        "from_ops": request.extension::<FromOps>().is_some(),
+        "ops_secret_left": request.header("x-brewless-ops").is_some(),
+    }))
 }
 
 /// What the application sees of a request, once the package has looked at it.
@@ -183,7 +193,8 @@ async fn the_status_has_the_keys_of_the_php_package() {
             .is_some_and(|now| now.ends_with("+00:00"))
     );
     assert!(response.json().get("tasks").is_none());
-    response.assert_header_missing("cache-control");
+    // Never kept by anything on the way.
+    response.assert_header("cache-control", "no-store");
 }
 
 #[tokio::test]
@@ -371,6 +382,15 @@ async fn a_release_refuses_what_never_ends_or_destroys_before_anything_runs() {
             "migrate:fresh",
         ),
         (json!(["queue:work"]), "queue:work"),
+        // Written the way the command line reads it: a quote, a backslash, an option in front.
+        (
+            json!(["migrate --force", r#""migrate:fresh" --force"#]),
+            "migrate:fresh",
+        ),
+        (json!(["'db:wipe'"]), "db:wipe"),
+        (json!([r"migrate\:fresh"]), "migrate:fresh"),
+        (json!(["php artisan --quiet migrate:reset"]), "migrate:reset"),
+        (json!(["-n 'queue:work'"]), "queue:work"),
     ] {
         app.post("/_ops/migrate")
             .header("x-brewless-ops", "test-secret")
@@ -472,11 +492,42 @@ async fn a_command_that_never_ends_or_destroys_is_refused() {
         "php artisan queue:work --tries=3",
         "schedule:work",
         "php artisan",
+        // A quote, a backslash or an option in front hides no name.
+        "'serve'",
+        r#""queue:work" --tries=3"#,
+        r"queue\:work",
+        "--quiet tinker",
+        "--quiet",
     ] {
         run(never_ending).await.assert_ok().assert_exact_json(json!({
             "ok": true, "exit_code": 1, "output": "", "seconds": 0.0, "refused": true,
         }));
     }
+
+    for (destructive, name) in [
+        (r#""migrate:fresh" --force"#, "migrate:fresh"),
+        ("'db:wipe'", "db:wipe"),
+        (r"migrate\:fresh", "migrate:fresh"),
+        (r"php artisan mig'rate:roll'back", "migrate:rollback"),
+        ("-n --quiet migrate:refresh", "migrate:refresh"),
+    ] {
+        run(destructive).await.assert_ok().assert_exact_json(json!({
+            "ok": true,
+            "exit_code": 1,
+            "output": format!("Command \"{name}\" throws data away and does not run over HTTP. Run it at the console, on purpose."),
+            "seconds": 0.0,
+            "refused": true,
+        }));
+    }
+
+    // A line that does not split is not run either.
+    run("'migrate:fresh").await.assert_ok().assert_exact_json(json!({
+        "ok": true,
+        "exit_code": 1,
+        "output": "The command has a quote that never closes.",
+        "seconds": 0.0,
+        "refused": false,
+    }));
 
     run("migrate:fresh --force").await.assert_ok().assert_exact_json(json!({
         "ok": true,
@@ -656,6 +707,51 @@ async fn a_post_without_the_secret_is_the_applications_own() {
         .header("x-brewless-ops", "test-secret")
         .await
         .assert_status(404);
+}
+
+#[tokio::test]
+async fn an_ops_route_of_the_applications_own_is_told_who_asks_and_never_sees_the_secret() {
+    let app = app(&[]);
+
+    app.post("/_ops/malware")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "from_ops": true, "ops_secret_left": false }));
+
+    // Without the secret, or with another, the request is passed on as it came.
+    app.post("/_ops/malware")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "from_ops": false, "ops_secret_left": false }));
+    app.post("/_ops/malware")
+        .header("x-brewless-ops", "wrong")
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "from_ops": false, "ops_secret_left": true }));
+}
+
+#[tokio::test]
+async fn the_packages_own_ops_answers_are_never_kept() {
+    let app = app(&[]);
+    let _console = fake_console(&app, "No failed jobs found.\n").await;
+
+    app.post("/_ops/schedule")
+        .header("x-brewless-ops", "test-secret")
+        .await
+        .assert_ok()
+        .assert_header("cache-control", "no-store");
+    app.post("/_ops/command")
+        .header("x-brewless-ops", "test-secret")
+        .json(json!({}))
+        .await
+        .assert_status(422)
+        .assert_header("cache-control", "no-store");
+    app.post("/")
+        .json(json!({ "secret": "test-secret", "task": "nothing" }))
+        .await
+        .assert_status(422)
+        .assert_header("cache-control", "no-store");
 }
 
 #[tokio::test]
@@ -1261,16 +1357,98 @@ mod signed_jobs {
             &SigningKey::derive(APP_KEY).unwrap(),
             brewless_laravel::signature::now() - 3700,
         );
-        // What a release that did not sign yet left on the queue, as the framework's own driver wrote it.
-        let unsigned = json!({ "payload": JOB }).to_string();
 
-        for message in [tampered.write(), another.write(), old.write(), unsigned] {
+        for message in [tampered.write(), another.write(), old.write()] {
             app.post("/")
                 .body(message)
                 .await
                 .assert_ok()
+                .assert_header("cache-control", "no-store")
                 .assert_json(json!({ "ok": false, "dropped": true }));
         }
+
+        assert_eq!(workers(&processes), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_message_without_a_signature_is_the_applications_own() {
+        let app = signing(&[]);
+        let processes = fake_console(&app, "").await;
+        // What a release that did not sign yet left on the queue, as the framework's own driver
+        // wrote it, or what anybody posts: the package neither runs nor answers it.
+        let unsigned = json!({ "payload": JOB }).to_string();
+
+        app.post("/")
+            .body(unsigned.clone())
+            .await
+            .assert_ok()
+            .assert_header_missing("cache-control")
+            .assert_see("app::jobs::Send");
+        app.post("/")
+            .body(json!({ "payload": JOB, "brewless_signature": 5 }).to_string())
+            .await
+            .assert_ok()
+            .assert_see("app::jobs::Send");
+
+        assert_eq!(workers(&processes), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_job_signed_for_a_queue_of_another_environment_is_dropped() {
+        // The same application key in two environments: the signature holds, the queue is not ours.
+        let app = signing(&[]);
+        let processes = fake_console(&app, "").await;
+        let sign = |queue: &str| {
+            Envelope::new(JOB.to_owned(), queue, 0)
+                .stamp(
+                    &SigningKey::derive(APP_KEY).unwrap(),
+                    brewless_laravel::signature::now(),
+                )
+                .write()
+        };
+
+        for queue in ["acme-shop-production", "default", ""] {
+            app.post("/")
+                .body(sign(queue))
+                .await
+                .assert_ok()
+                .assert_json(json!({ "ok": false, "dropped": true }));
+        }
+
+        assert_eq!(workers(&processes), Vec::<String>::new());
+
+        // A queue the application names as its own next to the one Brewless gave it.
+        let more = signing(&[("BREWLESS_QUEUES", "mail, reports")]);
+        let processes = fake_console(&more, "").await;
+
+        for queue in ["mail", "reports", "acme-shop-test"] {
+            more.post("/")
+                .body(sign(queue))
+                .await
+                .assert_ok()
+                .assert_json_fragment(json!({ "ok": true, "state": "done" }));
+        }
+        more.post("/")
+            .body(sign("acme-shop-production"))
+            .await
+            .assert_ok()
+            .assert_json(json!({ "ok": false, "dropped": true }));
+
+        assert_eq!(workers(&processes).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_job_does_not_run_while_the_cache_cannot_say_whether_it_ran_before() {
+        // A cache in a database that is not there.
+        let app = signing(&[("CACHE_STORE", "database")]);
+        let processes = fake_console(&app, "").await;
+
+        // Not a 200: the provider delivers it again.
+        app.post("/")
+            .body(signed(0).write())
+            .await
+            .assert_status(503)
+            .assert_json(json!({ "ok": false }));
 
         assert_eq!(workers(&processes), Vec::<String>::new());
     }
@@ -1310,7 +1488,9 @@ mod signed_jobs {
 }
 
 #[tokio::test]
-async fn a_job_delivered_to_an_application_that_does_not_sign_is_dropped() {
+async fn a_job_posted_to_an_application_that_does_not_sign_is_the_applications_own() {
+    // No queue calls the worker of an application that signs nothing, so the package has no
+    // answer of its own here: the post reaches the application as it came.
     let app = app(&[]);
     let processes = fake_console(&app, "").await;
 
@@ -1321,6 +1501,7 @@ async fn a_job_delivered_to_an_application_that_does_not_sign_is_dropped() {
         )
         .await
         .assert_ok()
-        .assert_json(json!({ "ok": false, "dropped": true }));
+        .assert_header_missing("cache-control")
+        .assert_see("brewless_signature");
     processes.assert_nothing_ran();
 }

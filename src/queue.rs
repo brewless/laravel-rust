@@ -75,6 +75,24 @@ pub fn signs_jobs(config: &Config) -> bool {
     default_driver(config) == SIGNED_DRIVER
 }
 
+/// The queues that are this application's own: the queue of the connection jobs go to when they
+/// name none (`SQS_QUEUE`, which Brewless gives every environment under a name of its own), and
+/// the names in `BREWLESS_QUEUES` (comma separated) for an application that puts jobs on more
+/// queues than that one. A job delivered to the worker runs only when the queue it names is one
+/// of these.
+#[must_use]
+pub fn own_queues(config: &Config) -> Vec<String> {
+    let mut queues = Vec::new();
+
+    if let Some(connection) = config.queue.connections.get(&config.queue.default) {
+        queues.push(connection.queue().to_owned());
+    }
+
+    queues.retain(|queue| !queue.is_empty());
+    queues.extend(crate::config::BrewlessConfig::of(config).queues);
+    queues
+}
+
 /// Do the application's jobs wait on a queue at the provider that cannot deliver them, because
 /// they are not signed?
 #[must_use]

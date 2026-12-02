@@ -63,6 +63,9 @@ pub struct BrewlessConfig {
     /// `BREWLESS_PREVIEW_DOMAINS` (`brewless.dev`), comma separated: a name under one of these
     /// is the test address Brewless gave the environment.
     pub preview_domains: Vec<String>,
+    /// `BREWLESS_QUEUES`, comma separated: the queues the application puts jobs on next to the
+    /// one Brewless gave it. A signed job that names any other queue is not run.
+    pub queues: Vec<String>,
 }
 
 impl BrewlessConfig {
@@ -94,6 +97,13 @@ impl BrewlessConfig {
                 &env.get::<String>("BREWLESS_PREVIEW_DOMAINS")
                     .unwrap_or_else(|| PREVIEW_DOMAIN.to_owned()),
             ),
+            queues: text("BREWLESS_QUEUES").map_or_else(Vec::new, |queues| {
+                queues
+                    .split(',')
+                    .map(|queue| queue.trim().to_owned())
+                    .filter(|queue| !queue.is_empty())
+                    .collect()
+            }),
         }
     }
 
@@ -133,6 +143,7 @@ impl fmt::Debug for BrewlessConfig {
             .field("domains", &self.domains)
             .field("edge_cache", &self.edge_cache)
             .field("preview_domains", &self.preview_domains)
+            .field("queues", &self.queues)
             .finish()
     }
 }

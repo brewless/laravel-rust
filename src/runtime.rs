@@ -56,10 +56,28 @@ pub fn without_artisan(command: &str) -> &str {
     command
 }
 
-/// The name of a command: its first word.
+/// The first word of a command line, as it was written. A quote or a backslash in it is not
+/// read, so this is not the name the console runs: [`name`] is.
+#[deprecated(
+    since = "0.3.2",
+    note = "use `name`, which reads quotes and backslashes as `split` does"
+)]
 #[must_use]
 pub fn name_of(command: &str) -> &str {
     without_artisan(command).split_whitespace().next().unwrap_or_default()
+}
+
+/// The name of a command as the console reads it: the first of the arguments [`split`] makes of
+/// the line that is not an option. Empty when the line names no command.
+///
+/// # Errors
+///
+/// Fails when the line does not split into arguments.
+pub fn name(command: &str) -> Result<String, SplitError> {
+    Ok(split(without_artisan(command))?
+        .into_iter()
+        .find(|argument| !argument.starts_with('-'))
+        .unwrap_or_default())
 }
 
 /// Whether a command never ends by itself.
@@ -388,9 +406,11 @@ fn moment_as_iso8601(moment: &str) -> Option<String> {
         return None;
     }
 
-    let (date, time) = (&moment[..10], &moment[11..19]);
+    // `is_moment` looks at the marks between the digits, not at what stands where digits should:
+    // a cell with other characters in those places may not be cut there at all.
+    let (date, time, zone) = (moment.get(..10)?, moment.get(11..19)?, moment.get(19..)?);
 
-    Some(match moment[19..].trim() {
+    Some(match zone.trim() {
         "" | "UTC" | "Z" => format!("{date}T{time}+00:00"),
         zone => format!("{date}T{time}{zone}"),
     })
@@ -512,10 +532,45 @@ mod tests {
     }
 
     #[test]
-    fn the_name_is_the_first_word() {
-        assert_eq!(name_of("php artisan migrate:fresh --seed"), "migrate:fresh");
-        assert_eq!(name_of(" route:list"), "route:list");
-        assert_eq!(name_of(""), "");
+    fn the_name_is_the_first_argument_that_is_not_an_option() {
+        assert_eq!(name("php artisan migrate:fresh --seed").unwrap(), "migrate:fresh");
+        assert_eq!(name(" route:list").unwrap(), "route:list");
+        assert_eq!(name("--quiet -n migrate:fresh --force").unwrap(), "migrate:fresh");
+        assert_eq!(name("").unwrap(), "");
+        assert_eq!(name("php artisan --quiet").unwrap(), "");
+    }
+
+    #[test]
+    fn the_name_is_read_the_way_the_command_is_split() {
+        for written in [
+            r#""migrate:fresh" --force"#,
+            "'migrate:fresh'",
+            r"migrate\:fresh",
+            r"mig'rate:fr'esh --seed",
+            r#"php artisan -n "migrate:fresh""#,
+        ] {
+            let name = name(written).unwrap();
+
+            assert_eq!(name, "migrate:fresh", "{written}");
+            assert!(destroys(&name), "{written}");
+        }
+
+        assert!(never_ends(&name(r"'queue:work' --tries=3").unwrap()));
+        assert_eq!(name("'migrate:fresh"), Err(SplitError::UnclosedQuote));
+    }
+
+    #[test]
+    fn a_cell_that_only_looks_like_a_moment_is_none() {
+        // Three bytes where the seconds stand: cutting after the second one would split a character.
+        assert_eq!(moment_as_iso8601("2026-12-01 20:15:\u{20ac}"), None);
+        assert_eq!(moment_as_iso8601("2026-12-01 20:15:\u{20ac}0 UTC"), None);
+        assert_eq!(
+            moment_as_iso8601("2026-12-01 20:15:00 \u{20ac}").as_deref(),
+            Some("2026-12-01T20:15:00\u{20ac}")
+        );
+
+        let printed = "ID  Queue  Job  Failed at\n1  database:default  Send  2026-12-01 20:15:\u{20ac}\n";
+        assert_eq!(failed_jobs(printed)[0].failed_at, None);
     }
 
     #[test]

@@ -58,7 +58,7 @@ use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 pub use crate::cache::CacheAtEdge;
 pub use crate::config::BrewlessConfig;
 pub use crate::edge::{EdgeGate, FromEdge, OnPreview, TrustEdge, VisitorAddress};
-pub use crate::ops::OpsRoutes;
+pub use crate::ops::{FromOps, OpsRoutes};
 pub use crate::preview::PreviewHost;
 
 /// The version of this package.

@@ -3,16 +3,21 @@
 //! The trigger posts the message as it stands on the queue and carries no secret of ours. What
 //! lets the job in is the signature the application put on it ([`crate::signature`]). Whatever
 //! happens to the job, the answer says it arrived: refused, the provider would deliver it again
-//! and again. Only a delivery another request is still handling is answered with a `409`, so the
-//! provider tries it again later.
+//! and again. Only a delivery another request is still handling is answered with a `409`, and
+//! one whose mark could not be taken with a `503`, so the provider tries it again later.
+//!
+//! A job runs only where it was queued: the queue it names (`brewless_queue`) has to be a queue
+//! of this application ([`crate::queue::own_queues`]). The signing key comes from the application
+//! key alone, so two environments that share one would otherwise run each other's jobs.
 //!
 //! Each delivery runs once. Its mark is taken in the application's cache before the job runs
 //! (`busy`, for as long as a request may take) and becomes `done` afterwards, for as long as the
 //! signature is good. The provider delivering a message again, or someone who saw it posting it
 //! again, sends the same signature and is dropped. A job that goes back on its queue, and a
 //! failed job that is retried, are signed again and are deliveries of their own. When the cache
-//! cannot be reached a delivery runs: its signature and its moment still hold, and dropping
-//! every job would lose them.
+//! cannot be reached nothing says whether a delivery ran before, so it does not run: the answer
+//! is a `503` and the provider delivers it again, until the cache is back or the signature is
+//! too old.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,19 +79,17 @@ pub fn claimed(taken: bool, standing: Option<&str>) -> Claim {
     }
 }
 
-/// Take the mark of a delivery, and say what to do with it.
-async fn claim(signature: &str) -> Claim {
+/// Take the mark of a delivery, and say what to do with it. `None` when the cache cannot be
+/// reached: then nothing says whether it ran before.
+async fn claim(signature: &str) -> Option<Claim> {
     let key = signature::delivery_key(signature);
     // As long as an ops request may run, and a minute.
     let running = i64::try_from(OPS_TIME_LIMIT + 60).unwrap_or(960).seconds();
 
     match laravel::cache::add(&key, "busy", running).await {
-        Ok(true) => Claim::Run,
-        Ok(false) => claimed(false, laravel::cache::get::<String>(&key).await.ok().flatten().as_deref()),
-        Err(_) => {
-            tracing::warn!(target: "brewless", "brewless: the cache could not be reached, so a queue message runs without checking whether it ran before");
-            Claim::Run
-        }
+        Ok(true) => Some(Claim::Run),
+        Ok(false) => Some(claimed(false, laravel::cache::get::<String>(&key).await.ok().flatten().as_deref())),
+        Err(_) => None,
     }
 }
 
@@ -102,12 +105,17 @@ async fn finish(signature: &str) {
 pub async fn receive(body: &[u8], envelope: &Envelope, keys: &[SigningKey]) -> (u16, Value) {
     let dropped = (200, json!({ "ok": false, "dropped": true }));
 
-    if let Verdict::Drop(reason) = judge(envelope, keys, signature::now(), signature::max_age()) {
-        // Why, never what the job carries.
+    let verdict = match judge(envelope, keys, signature::now(), signature::max_age()) {
+        Verdict::Run if !is_own_queue(envelope.queue.as_deref(), &crate::queue::own_queues(&laravel::config())) => {
+            Verdict::Drop("it was put on a queue that is not this application's")
+        }
+        verdict => verdict,
+    };
+
+    if let Verdict::Drop(reason) = verdict {
+        // Why, and nothing the message says itself: whoever sent it may have written anything in it.
         tracing::warn!(
             target: "brewless",
-            job = envelope.id().as_deref().unwrap_or(""),
-            signed = envelope.signature.is_some(),
             bytes = body.len(),
             "brewless: a queue message was dropped: {reason}"
         );
@@ -117,13 +125,18 @@ pub async fn receive(body: &[u8], envelope: &Envelope, keys: &[SigningKey]) -> (
 
     let signature = envelope.signature.as_deref().unwrap_or_default();
 
+    // From here on the signature holds: the job is one this application queued.
     match claim(signature).await {
-        Claim::Done => {
+        Some(Claim::Done) => {
             tracing::warn!(target: "brewless", job = envelope.id().as_deref().unwrap_or(""), "brewless: a queue message that was handled already was dropped");
             return dropped;
         }
-        Claim::Busy => return (409, json!({ "ok": false })),
-        Claim::Run => {}
+        Some(Claim::Busy) => return (409, json!({ "ok": false })),
+        Some(Claim::Run) => {}
+        None => {
+            tracing::warn!(target: "brewless", "brewless: the cache could not be reached, so a queue message was not run: nothing says whether it ran before");
+            return (503, json!({ "ok": false }));
+        }
     }
 
     let started = Instant::now();
@@ -152,6 +165,12 @@ pub async fn receive(body: &[u8], envelope: &Envelope, keys: &[SigningKey]) -> (
             (200, json!({ "ok": false }))
         }
     }
+}
+
+/// Whether the queue a job names is one of the application's own.
+#[must_use]
+pub fn is_own_queue(named: Option<&str>, own: &[String]) -> bool {
+    named.is_some_and(|named| own.iter().any(|queue| queue == named))
 }
 
 /// Run the one job with a worker of its own, the way `queue:work` runs a job: its tries, its
@@ -271,6 +290,19 @@ mod tests {
         assert_eq!(claimed(false, Some("busy")), Claim::Busy);
         // The mark ran out between the two looks: let the provider try again.
         assert_eq!(claimed(false, None), Claim::Busy);
+    }
+
+    #[test]
+    fn a_job_of_another_queue_is_not_this_applications() {
+        let own = ["acme-shop-test".to_owned(), "mail".to_owned()];
+
+        assert!(is_own_queue(Some("acme-shop-test"), &own));
+        assert!(is_own_queue(Some("mail"), &own));
+        assert!(!is_own_queue(Some("acme-shop-production"), &own));
+        assert!(!is_own_queue(Some("ACME-SHOP-TEST"), &own));
+        assert!(!is_own_queue(Some(""), &own));
+        assert!(!is_own_queue(None, &own));
+        assert!(!is_own_queue(Some("default"), &[]));
     }
 
     #[test]

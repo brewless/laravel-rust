@@ -4,14 +4,16 @@
 //! framework checks the host (Brewless calls the container on the container's own address, not
 //! on `APP_URL`), without a session, cookie or CSRF token, and outside the 30 seconds a route
 //! gets. A request without the ops secret is passed on untouched, so what it gets is whatever
-//! the application answers there: its own 404, or its own route.
+//! the application answers there: its own 404, or its own route. One with the secret on a route
+//! the package does not have is passed on too, without the header that carried the secret.
 //!
-//! Every answer is JSON with `ok`, in the shapes of the PHP package `brewless/laravel`.
+//! Every answer is JSON with `ok`, in the shapes of the PHP package `brewless/laravel`, and says
+//! `Cache-Control: no-store`: nothing between Brewless and the container keeps one.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use laravel::http::{Json, Method, Middleware, Next, Request, Response, header};
+use laravel::http::{HeaderValue, Json, Method, Middleware, Next, Request, Response, header};
 use serde_json::{Map, Value, json};
 
 use crate::cache::is_ops_path;
@@ -19,6 +21,11 @@ use crate::config::{BrewlessConfig, OPS_SECRET_HEADER, QUEUE_SECONDS};
 use crate::runtime::{self, Failed, Ran};
 use crate::signature::{self, Envelope};
 use crate::{delivery, heartbeat, queue, secret};
+
+/// Set on a request that carried the ops secret and is passed on to the application: a route
+/// the package does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FromOps;
 
 /// The global middleware that answers the ops routes.
 #[derive(Debug, Clone)]
@@ -66,14 +73,17 @@ impl Middleware for OpsRoutes {
         let given = in_header.or_else(|| body.get("secret").and_then(Value::as_str).map(str::to_owned));
 
         // A job the provider's queue trigger delivers carries no secret of ours, only the signature
-        // this application put on it. One whose signature does not hold is answered, not run.
+        // this application put on it. One whose signature does not hold is answered, not run. An
+        // application that signs no jobs is sent none, and a message without a signature is not
+        // one of them: both are the application's own, like any other post.
         if trigger && given.is_none() {
             let message = request.content().map(|bytes| bytes.to_vec()).unwrap_or_default();
+            let config = laravel::config();
 
-            if let Some(envelope) = Envelope::read(&message) {
-                let config = laravel::config();
+            if queue::signs_jobs(&config)
+                && let Some(envelope) = Envelope::read(&message).filter(|envelope| envelope.signature.is_some())
+            {
                 let keys = signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
-                let keys = if queue::signs_jobs(&config) { keys } else { Vec::new() };
                 let (status, body) = delivery::receive(&message, &envelope, &keys).await;
 
                 return Ok(answer(status, body));
@@ -109,8 +119,14 @@ impl Middleware for OpsRoutes {
             (Method::POST, "/_ops/queue/retry") => attempt(retry_failed().await),
             (Method::GET, "/_ops/status") => status(&self.config).await,
             (Method::POST, "") => trigger_task(&body).await,
-            // The routes the package does not have (malware, mail-events).
-            _ => next.run(request).await,
+            // The routes the package does not have (malware, mail-events). The secret has done
+            // its job: the application is told who asked, not shown the secret.
+            _ => {
+                request.headers_mut().remove(OPS_SECRET_HEADER);
+                request.extensions_mut().insert(FromOps);
+
+                next.run(request).await
+            }
         })
     }
 }
@@ -123,8 +139,15 @@ fn is_form(request: &Request) -> bool {
     })
 }
 
+/// An answer of the package itself: never kept by anything between Brewless and the container.
 fn answer(status: u16, body: Value) -> Response {
-    Response::new(Json(body)).with_status(status)
+    let mut response = Response::new(Json(body)).with_status(status);
+
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    response
 }
 
 /// One command on one line.
@@ -172,11 +195,12 @@ async fn release(body: &Value) -> Response {
         );
     };
 
-    // One that never ends or throws data away is refused before any runs.
+    // One that never ends or throws data away is refused before any runs. The name is read the
+    // way the line is split when it runs; a line that does not split never runs at all.
     for line in &lines {
-        let name = runtime::name_of(line);
+        let name = runtime::name(line).unwrap_or_default();
 
-        if runtime::never_ends(name) || runtime::destroys(name) {
+        if runtime::never_ends(&name) || runtime::destroys(&name) {
             return failed(format!(
                 "Release command \"{name}\" is refused: it never ends or throws data away."
             ));
@@ -250,16 +274,19 @@ async fn command(body: &Value) -> Response {
     };
 
     let started = Instant::now();
-    let name = runtime::name_of(line);
+    // Read the way the line is split when it runs, so a quote or a backslash hides no name.
+    let Ok(name) = runtime::name(line) else {
+        return answer(200, does_not_split());
+    };
 
-    if name.is_empty() || runtime::never_ends(name) {
+    if name.is_empty() || runtime::never_ends(&name) {
         return answer(
             200,
             json!({ "ok": true, "exit_code": 1, "output": "", "seconds": 0.0, "refused": true }),
         );
     }
 
-    if runtime::destroys(name) {
+    if runtime::destroys(&name) {
         return answer(
             200,
             json!({
@@ -283,21 +310,23 @@ async fn command(body: &Value) -> Response {
                 "refused": false,
             }),
         ),
-        Err(Failed::Split(_)) => answer(
-            200,
-            json!({
-                "ok": true,
-                "exit_code": 1,
-                "output": "The command has a quote that never closes.",
-                "seconds": 0.0,
-                "refused": false,
-            }),
-        ),
+        Err(Failed::Split(_)) => answer(200, does_not_split()),
         Err(error) => {
             report(error);
             answer(500, json!({ "ok": false }))
         }
     }
+}
+
+/// What a command that does not split into arguments is answered with.
+fn does_not_split() -> Value {
+    json!({
+        "ok": true,
+        "exit_code": 1,
+        "output": "The command has a quote that never closes.",
+        "seconds": 0.0,
+        "refused": false,
+    })
 }
 
 /// The answer of a task: its own keys next to `ok`, or a 500 without the reason, which may quote
@@ -372,8 +401,8 @@ async fn retry_failed() -> Result<Value, Failed> {
 ///
 /// Brewless asks for the status right before it lets the queue call the worker. The first time a
 /// container that signs is asked, it works what waits on the queue itself, with the queue's own
-/// key: jobs a release that did not sign yet left there would be dropped once the queue delivers
-/// them, because they carry no signature.
+/// key: jobs a release that did not sign yet left there are not taken as jobs once the queue
+/// delivers them, because they carry no signature.
 async fn status(config: &BrewlessConfig) -> Response {
     let failed = match runtime::run("queue:failed").await {
         Ok(ran) => runtime::failed_jobs(&ran.output),
