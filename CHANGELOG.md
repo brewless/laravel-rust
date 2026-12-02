@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.3.2 - 2026-12-02
+
+The rest of the security review (BL-418): what an ops call may run, what a post to `/` is taken
+for, where a signed job runs, and what is trusted on whose word. One new switch,
+`BREWLESS_REQUIRE_EDGE`, off unless you turn it on.
+
+### Added
+
+- `BREWLESS_REQUIRE_EDGE=true`: with an edge secret, a request that did not come through the edge
+  gets a `421`, so nobody walks around the edge's firewall and limits on the container's own
+  address. Still answered without the edge: `GET /up`, a call with the ops secret, a trigger of
+  the provider and a signed job on `POST /`, and the test address. Off by default; nothing
+  changes until it is set.
+- `BREWLESS_QUEUES`: the queues an application puts jobs on next to the one Brewless gave it, for
+  the check on `brewless_queue` below.
+- `runtime::name` reads the name of a command the way the line is split when it runs.
+  `runtime::name_of`, which takes the first word as it was written, is deprecated.
+
+### Changed
+
+- A destructive or never-ending command is refused however it is written: `"migrate:fresh"
+  --force`, `'db:wipe'`, `migrate\:fresh` and `--quiet migrate:fresh` ran on `/_ops/command` and
+  `/_ops/migrate`, because the check read the first word as it stood while the command line took
+  the quotes and the backslash off.
+- A post to `/` is taken as a job only by an application that signs its jobs, and only when the
+  message carries a `brewless_signature`. Before, every container with an ops secret answered
+  any JSON object with a `payload` itself and wrote an id from that unchecked message in its log.
+  Such a post is now the application's own, and a dropped job is logged with the reason and
+  nothing the message says itself. The answers for a job that was signed are what they were.
+- A signed job runs only when the queue it names (`brewless_queue`) is the application's own
+  queue (`SQS_QUEUE`) or one of `BREWLESS_QUEUES`: with one `APP_KEY` in two environments, a job
+  signed in one was accepted in the other. What is signed did not change, so jobs signed by 0.3.0
+  and 0.3.1 still run. An application that has jobs on other queues delivered to its worker names
+  those queues in `BREWLESS_QUEUES`.
+- When the cache cannot be reached a delivered job does not run and the answer is a `503`, so the
+  provider delivers it again. Before, it ran without anything saying whether it ran before.
+- With `Cdn-Host` on a request from the edge, `X-Forwarded-Host` is never read. Before, a
+  `Cdn-Host` that named no domain of the application let `X-Forwarded-Host` name one.
+- The container's address at Scaleway and the names under `BREWLESS_PREVIEW_DOMAINS` are told to
+  the framework's host check only on Brewless (an ops secret, an edge secret or `RELEASE`). An
+  application that runs somewhere else answers only for the domains it named itself.
+- A request with the ops secret on an `/_ops/` route the package does not have reaches the
+  application without the `X-Brewless-Ops` header, and with the extension `FromOps` that says the
+  secret was checked. The package's own ops answers carry `Cache-Control: no-store`.
+
+### Fixed
+
+- A row of `queue:failed` whose last cell only looks like a moment no longer stops
+  `/_ops/status`: a character of more than one byte where the seconds stand was cut in two.
+
 ## 0.3.1 - 2026-12-02
 
 The edge keeps less: three changes to `CacheAtEdge` after a security review (BL-418). Update if

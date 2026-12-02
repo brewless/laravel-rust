@@ -12,7 +12,7 @@ Built and tested against `laravel-rust` 0.1.2 and 0.1.3. Rust 1.99 or newer.
 
 ```toml
 [dependencies]
-brewless-laravel = { version = "0.3", features = ["sqs"] }   # "sqs": see "Signed jobs"
+brewless-laravel = { version = "0.3.2", features = ["sqs"] }   # "sqs": see "Signed jobs"
 ```
 
 Two lines in the application. In `src/app.rs`, the provider:
@@ -42,8 +42,9 @@ on the application you created.
 
 ## What it does
 
-The provider adds four global middleware in front of the framework's own, in this order:
-`TrustEdge`, `PreviewHost`, `OpsRoutes`, `CacheAtEdge`. It tells the framework's host check which
+The provider adds its global middleware in front of the framework's own, in this order:
+`TrustEdge`, `PreviewHost`, `OpsRoutes`, `RequireEdge` (only with `BREWLESS_REQUIRE_EDGE=true`),
+`CacheAtEdge`. It tells the framework's host check which
 hosts the application answers for, hands the `sqs` queue connection the key of a queue at
 Scaleway, and adds the `smtp` mailer.
 
@@ -52,7 +53,13 @@ Scaleway, and adds the `smtp` mailer.
 Answered only with the ops secret, in the header `X-Brewless-Ops` or in the JSON body as `secret`,
 compared in constant time. Without the secret, or on a container started without one, the request
 is passed on untouched: it gets the application's own 404, exactly like any address that does not
-exist. Every answer is JSON with `ok`, in the shapes of the PHP package.
+exist. Every answer is JSON with `ok`, in the shapes of the PHP package, and carries
+`Cache-Control: no-store`.
+
+A request with the secret on a route under `/_ops/` the package does not have is passed on to the
+application, for a route of its own there. It arrives without the `X-Brewless-Ops` header and
+with the extension `FromOps`: `request.extension::<FromOps>()` says the ops secret was checked,
+and the application never holds the secret itself.
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -79,7 +86,10 @@ characters. A command may take 15 minutes.
 **Release.** Stops at the first command that does not end with exit code 0, and answers `500`
 with `{"ok": false, "error": "Release command \"...\" ended with exit code 1."}`. Commands that
 never end (`serve`, `queue:work`, ...) or throw data away (`migrate:fresh`, `db:wipe`, ...) are
-refused, here and on `/_ops/command`.
+refused, here and on `/_ops/command`. The name is read the way the line is split when it runs:
+the first argument that is not an option, with quotes and backslashes taken off. So
+`"migrate:fresh" --force`, `'db:wipe'`, `migrate\:fresh` and `--quiet migrate:fresh` are refused
+like `migrate:fresh`.
 
 **Schedule.** One call is one `schedule:run`, as cron does every minute on a server. The
 framework reads every schedule in UTC.
@@ -125,7 +135,7 @@ worker has no `--tries`.
   application whose jobs wait on a queue at the provider without being signed (no `sqs` feature
   of this package, no application key, a FIFO queue, or `BREWLESS_SIGNED_JOBS=false`) leaves
   `schedule` out and gives the same list as `tasks`: Brewless then keeps looking in every
-  minute, because a queue that delivered its jobs would have them dropped.
+  minute, because a job its queue delivered would not be taken as a job.
 - When `schedule:list --json` fails (a task with no occurrence within four years stops it),
   `schedule` is left out as well.
 
@@ -136,7 +146,8 @@ seconds a route gets.
 ### Trust in the edge (`TrustEdge`)
 
 The edge sends the visitor's hostname in `Cdn-Host` (or `X-Forwarded-Host`) and the edge secret
-in `X-Brewless-Edge`. With `BREWLESS_EDGE_SECRET` or `BREWLESS_EDGE_SECRET_PREVIOUS`, and only
+in `X-Brewless-Edge`. When `Cdn-Host` is there it is the only name read: one that is not the
+application's leaves the request on the hostname it arrived on, whatever `X-Forwarded-Host` says. With `BREWLESS_EDGE_SECRET` or `BREWLESS_EDGE_SECRET_PREVIOUS`, and only
 then, the request is taken as HTTPS on that hostname, when the hostname is one of
 `BREWLESS_DOMAINS` or a subdomain of one, and the visitor is the address `BREWLESS_EDGE_HOPS`
 entries from the end of `X-Forwarded-For`, once the container network's own entries are taken off.
@@ -173,7 +184,21 @@ The framework's host check is told to answer for every domain in `BREWLESS_DOMAI
 `it-mil`, and the names under `BREWLESS_PREVIEW_DOMAINS`.
 
 Off Brewless (no ops secret, no edge secret, no `RELEASE`) the provider leaves the
-application's trusted proxies alone.
+application's trusted proxies alone, and the host check answers only for `BREWLESS_DOMAINS`, the
+host of `APP_URL` and their subdomains: not for a container's address or a test address.
+
+**Only through the edge (`RequireEdge`).** The container's own address answers whoever knows it,
+without the edge's firewall and limits in front. With `BREWLESS_REQUIRE_EDGE=true` and an edge
+secret, a request that did not carry the edge secret gets `421 Misdirected Request`, unless it is
+one of the calls that never come through the edge:
+
+- `GET /up`, the health check;
+- a call with the ops secret, on `/_ops/*` or as a trigger on `POST /`;
+- a signed job a queue delivers on `POST /`;
+- a request on the test address (a name under `BREWLESS_PREVIEW_DOMAINS`), which has no edge.
+
+Off by default: turn it on once every visitor reaches the application through the edge, and the
+health check of the container is on `/up`. Without an edge secret the variable does nothing.
 
 A request that came through the edge carries the extension `FromEdge`; one on the test address
 `OnPreview`.
@@ -236,7 +261,7 @@ put on it, crons call the scheduler only at the moments of the schedule, and not
 the worker.
 
 ```toml
-brewless-laravel = { version = "0.3", features = ["sqs"] }
+brewless-laravel = { version = "0.3.2", features = ["sqs"] }
 ```
 
 The provider then puts a driver of its own (`brewless-sqs`) in the place of the framework's,
@@ -262,14 +287,18 @@ moment it was signed. After a rotation a job signed with one of `APP_PREVIOUS_KE
 
 **What the queue delivers.** A queue trigger at Scaleway posts the message as it stands to `/`
 of the worker container, without any secret. A JSON object with the job as a string in `payload`
-is taken as a job, on a container that has the ops secret:
+and a `brewless_signature` is taken as a job, on a container that has the ops secret, of an
+application that signs its jobs. Any other post to `/` is the application's own, as it came: the
+package neither answers nor logs it.
 
 | The message | Answer |
 | --- | --- |
 | Signature holds, signed within `BREWLESS_JOB_MAX_AGE` seconds (3600) and not more than a minute ahead | The job runs: `200 {"ok": true, "job": "<name>", "state": "done", "seconds": 0.4}`; `state` is `done`, `failed`, `released` or `delayed` |
-| No signature, one that does not hold, or signed too long ago | `200 {"ok": false, "dropped": true}`, and a warning in the log that says why, never what the job carries |
+| A signature that does not hold, or signed too long ago | `200 {"ok": false, "dropped": true}`, and a warning in the log that says why and nothing the message says itself |
+| Signed for a queue that is not this application's | `200 {"ok": false, "dropped": true}`, with the same warning |
 | Delivered before and handled | `200 {"ok": false, "dropped": true}` |
 | Delivered before and still being handled by another request | `409 {"ok": false}`: the provider tries again later |
+| The cache cannot be reached | `503 {"ok": false}`: the job does not run and the provider tries again later |
 | The worker for it could not be started | `200 {"ok": false}`, and the reason in the log |
 
 The answer is a success whatever became of the job: refused, the provider would deliver it again
@@ -284,10 +313,19 @@ is tried again therefore goes back on its queue as a new message, one attempt fu
 again. A delay of more than 15 minutes, the most a queue at the provider takes, is written in the
 message, and a job that arrives early is put back for what is left.
 
+**A job runs where it was queued.** The signing key comes from the application key alone, so two
+environments with the same `APP_KEY` sign alike. A delivered job therefore runs only when the
+queue it names (`brewless_queue`) is this application's: the queue of the connection
+(`SQS_QUEUE`, which Brewless names differently for every environment) or one of
+`BREWLESS_QUEUES`. An application that puts jobs on other queues than the one Brewless gave it
+(`.on_queue("mail")`) and has them delivered names those in `BREWLESS_QUEUES=mail,reports`.
+
 **Each delivery runs once.** A delivery is marked in the application's cache by its signature
 before it runs and when it is done, for as long as the signature is good. The provider
 delivering a message twice, or someone posting a message they saw, is dropped. The cache has to
-be one every container shares (`database`, `redis`); when it cannot be reached a delivery runs.
+be one every container shares (`database`, `redis`). When it cannot be reached nothing says
+whether a delivery ran before, so it does not run: the answer is `503` and the provider delivers
+it again, until the cache is back.
 
 **A job may take as long as one request to the worker.** Give the worker a `timeout` in
 `brewless.yml` above the longest job.
@@ -297,11 +335,13 @@ still read the queue with the queue's own key. What is read there needs no signa
 holds that key can put a message on the queue.
 
 **Upgrading from a release that did not sign.** Jobs such a release left on the queue carry no
-signature and would be dropped once the queue delivers them. Brewless asks `/_ops/status` right
+signature, so the package does not take them when the queue delivers them: they reach the
+application's own `POST /`, and unless that answers with a success the provider keeps them on
+the queue. Brewless asks `/_ops/status` right
 before it lets the queue call the worker; the first time a container that signs is asked, it
 works what waits on the queue itself, for at most ten seconds. A queue with more work than that
-at the moment of the first deploy: call `POST /_ops/queue` until it is empty, or accept that the
-rest is dropped. The PHP package drops them all.
+at the moment of the first deploy: call `POST /_ops/queue` until it is empty. The PHP package
+drops them all.
 
 **Not signed:** an application without `APP_KEY`, a FIFO queue (the framework's driver groups
 its messages; this one does not), a job the framework kept in its cache because it was too large
@@ -359,6 +399,7 @@ message (`queued as <id>`) becomes the sent message's id. The mailer is added on
 | `BREWLESS_EDGE_HOPS` | Entries the edge writes in `X-Forwarded-For` (2). |
 | `BREWLESS_EDGE_CACHE` | Seconds for `s-maxage` (3600). `0`, or set to nothing, turns it off. Read as PHP reads `(int)`. |
 | `BREWLESS_PREVIEW_DOMAINS` | The test domains, comma separated (`brewless.dev`). |
+| `BREWLESS_REQUIRE_EDGE` | `true` (or `1`, `on`, `yes`): with an edge secret, visitors are answered only through the edge; anything else gets a `421`. Off unless set. |
 | `RELEASE` | The release number, reported by `/_ops/status`. |
 | `APP_URL` | Read through the framework's own configuration. |
 | `SQS_ACCESS_KEY_ID`, `SQS_SECRET_ACCESS_KEY` | The key of the queue, for the `sqs` connection only. Both, or neither. |
@@ -366,6 +407,7 @@ message (`queued as <id>`) becomes the sent message's id. The mailer is added on
 | `SQS_REGION` | The region of the queue, when it is not `AWS_DEFAULT_REGION`. |
 | `BREWLESS_SIGNED_JOBS` | `false` keeps the framework's own `sqs` driver: nothing is signed. |
 | `BREWLESS_JOB_MAX_AGE` | Seconds a signed job is good for (3600). |
+| `BREWLESS_QUEUES` | Queues the application puts jobs on next to `SQS_QUEUE`, comma separated. A signed job that names any other queue is not run. |
 | `APP_KEY`, `APP_PREVIOUS_KEYS` | What jobs are signed with, through a key derived from them. |
 | `MAIL_HOST`, `MAIL_PORT` (587) | The mail server. Without `MAIL_HOST` there is no `smtp` mailer. |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | The sign-in. Both, or neither. |
@@ -388,7 +430,7 @@ Read by the framework itself and set by Brewless: `QUEUE_CONNECTION`, `SQS_PREFI
 | `sqs` | off | Signed jobs on a queue at Scaleway Queues (`aws-sdk-sqs`, which the framework's own `sqs` feature already brings). |
 | `s3` | off | `files::make_public` (`aws-sdk-s3`, which the framework's own `s3` feature already brings). |
 
-Without mail: `brewless-laravel = { version = "0.3", default-features = false }`.
+Without mail: `brewless-laravel = { version = "0.3.2", default-features = false }`.
 
 ## How it differs from brewless/laravel
 
@@ -398,7 +440,7 @@ Without mail: `brewless-laravel = { version = "0.3", default-features = false }`
 | Schedule time zone | `Europe/Amsterdam` unless `SCHEDULE_TIMEZONE` says otherwise. | Always `UTC`: the framework's scheduler has no time zone. `SCHEDULE_TIMEZONE` is not read. |
 | Queue tries | `--tries=3` on every call. | The job's own `tries`; the worker has no such option. |
 | Signed jobs (a queue trigger that delivers one job per call) | Always, on `sqs` and `database`. The job runs inside the request. | With the feature `sqs`, on `sqs`. The job runs with a worker of its own, started for that one message. The job is one string inside the message, so the signature does not depend on how the JSON is written. |
-| Jobs a release that did not sign left on the queue | Dropped. | Worked from the queue itself at the first status call, for ten seconds; what is left after that is dropped. |
+| Jobs a release that did not sign left on the queue | Dropped. | Worked from the queue itself at the first status call, for ten seconds; what the queue delivers after that is the application's own post, not a job. |
 | A public file | `Storage::put($path, $contents, 'public')`. | `files::make_public($path)` after the write (feature `s3`). |
 | `failed[].failed_at`, heartbeats | The application's time zone. | UTC. |
 | Heartbeat store | A cache store (`BREWLESS_HEARTBEAT_STORE`, `file`). | A file in `storage/framework`; the variable is not read. |
