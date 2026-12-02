@@ -207,9 +207,7 @@ pub async fn run_with(command: &str, variables: &[(&str, &std::ffi::OsStr)]) -> 
         .timeout(i64::try_from(OPS_TIME_LIMIT).unwrap_or(900).seconds())
         .quietly()
         .on_output(move |output| {
-            sink.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(output.bytes());
+            keep(&mut sink.lock().unwrap_or_else(PoisonError::into_inner), output.bytes());
         })
         .run()
         .await
@@ -416,6 +414,18 @@ fn moment_as_iso8601(moment: &str) -> Option<String> {
     })
 }
 
+/// The most a command's output is kept in memory: enough for [`limit`] to cut it at
+/// [`OUTPUT_LIMIT`] characters of up to four bytes each, and to know there was more.
+const KEPT_BYTES: usize = (OUTPUT_LIMIT + 1) * 4;
+
+/// Add what a command printed to what is kept of it, no further than [`KEPT_BYTES`]: a command
+/// that prints without end does not fill the container's memory.
+fn keep(printed: &mut Vec<u8>, bytes: &[u8]) {
+    let room = KEPT_BYTES.saturating_sub(printed.len());
+
+    printed.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
 /// Cut what was printed off at [`OUTPUT_LIMIT`] characters, with `...` behind it, as Laravel's
 /// `Str::limit` does.
 #[must_use]
@@ -590,6 +600,19 @@ mod tests {
     fn commands_that_never_end_or_destroy_are_known() {
         assert!(never_ends("serve") && never_ends("queue:work") && !never_ends("migrate"));
         assert!(destroys("migrate:fresh") && destroys("db:wipe") && !destroys("migrate"));
+    }
+
+    #[test]
+    fn output_is_kept_no_further_than_the_limit_needs() {
+        let mut printed = Vec::new();
+        for _ in 0..10 {
+            keep(&mut printed, "é".repeat(OUTPUT_LIMIT).as_bytes());
+        }
+
+        assert_eq!(printed.len(), KEPT_BYTES);
+        let output = limit(&String::from_utf8_lossy(&printed));
+        assert_eq!(output.chars().count(), OUTPUT_LIMIT + 3);
+        assert!(output.ends_with("é..."));
     }
 
     #[test]

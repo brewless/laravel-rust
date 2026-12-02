@@ -15,6 +15,12 @@ A signed job is bound to its environment (BL-418).
 - `signature::keys` takes the environment as a third argument. `SigningKey::derive_for` derives
   the key of one environment; `SigningKey::derive` is the key without one, as before.
 
+### Fixed
+
+- The output of a command run through `/_ops/command` is kept in memory no further than the
+  100,000 characters that are reported (at most about 400 KB), so a command that prints without
+  end no longer fills the container's memory (BL-418, P3).
+
 ### Upgrading
 
 **A job that 0.3 signed and that is still on the queue when the new release goes live fails
