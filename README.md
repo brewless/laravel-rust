@@ -287,9 +287,10 @@ moment it was signed. After a rotation a job signed with one of `APP_PREVIOUS_KE
 
 **What the queue delivers.** A queue trigger at Scaleway posts the message as it stands to `/`
 of the worker container, without any secret. A JSON object with the job as a string in `payload`
-and a `brewless_signature` is taken as a job, on a container that has the ops secret, of an
-application that signs its jobs. Any other post to `/` is the application's own, as it came: the
-package neither answers nor logs it.
+is taken as a job, on a container that has the ops secret, of an application that signs its
+jobs; without a `brewless_signature` that holds it is answered and not run. Any other post to
+`/`, and every post at an application that signs no jobs, is the application's own, as it came:
+the package neither answers nor logs it.
 
 | The message | Answer |
 | --- | --- |
