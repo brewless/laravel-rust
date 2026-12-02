@@ -1520,24 +1520,23 @@ mod signed_jobs {
     }
 
     #[tokio::test]
-    async fn a_message_without_a_signature_is_the_applications_own() {
+    async fn a_message_without_a_signature_is_answered_and_never_run() {
         let app = signing(&[]);
         let processes = fake_console(&app, "").await;
         // What a release that did not sign yet left on the queue, as the framework's own driver
-        // wrote it, or what anybody posts: the package neither runs nor answers it.
-        let unsigned = json!({ "payload": JOB }).to_string();
-
-        app.post("/")
-            .body(unsigned.clone())
-            .await
-            .assert_ok()
-            .assert_header_missing("cache-control")
-            .assert_see("app::jobs::Send");
-        app.post("/")
-            .body(json!({ "payload": JOB, "brewless_signature": 5 }).to_string())
-            .await
-            .assert_ok()
-            .assert_see("app::jobs::Send");
+        // wrote it, or what anybody posts. Answered with a 200, so the trigger does not send it
+        // again and again; never run.
+        for unsigned in [
+            json!({ "payload": JOB }).to_string(),
+            json!({ "payload": JOB, "brewless_signature": 5 }).to_string(),
+        ] {
+            app.post("/")
+                .body(unsigned)
+                .await
+                .assert_ok()
+                .assert_header("cache-control", "no-store")
+                .assert_json(json!({ "ok": false, "dropped": true }));
+        }
 
         assert_eq!(workers(&processes), Vec::<String>::new());
     }
@@ -1613,12 +1612,13 @@ mod signed_jobs {
             .await
             .assert_ok()
             .assert_json_fragment(json!({ "ok": true, "state": "done" }));
-        // One that was not signed is nobody's the edge did not let through.
+        // One that was not signed is answered by the package as well, and not run.
         app.post("/")
             .header("host", CONTAINER)
             .body(json!({ "payload": JOB }).to_string())
             .await
-            .assert_status(421);
+            .assert_ok()
+            .assert_json(json!({ "ok": false, "dropped": true }));
     }
 
     #[tokio::test]

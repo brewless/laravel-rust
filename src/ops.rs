@@ -73,15 +73,16 @@ impl Middleware for OpsRoutes {
         let given = in_header.or_else(|| body.get("secret").and_then(Value::as_str).map(str::to_owned));
 
         // A job the provider's queue trigger delivers carries no secret of ours, only the signature
-        // this application put on it. One whose signature does not hold is answered, not run. An
-        // application that signs no jobs is sent none, and a message without a signature is not
-        // one of them: both are the application's own, like any other post.
+        // this application put on it. One whose signature does not hold, or that has none, is
+        // answered and not run: an answer that is no 200 would have the trigger send it again
+        // and again. An application that signs no jobs is sent none, so there a post to `/` is
+        // the application's own, like any other.
         if trigger && given.is_none() {
             let message = request.content().map(|bytes| bytes.to_vec()).unwrap_or_default();
             let config = laravel::config();
 
             if queue::signs_jobs(&config)
-                && let Some(envelope) = Envelope::read(&message).filter(|envelope| envelope.signature.is_some())
+                && let Some(envelope) = Envelope::read(&message)
             {
                 let keys = signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
                 let (status, body) = delivery::receive(&message, &envelope, &keys).await;

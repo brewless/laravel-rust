@@ -24,11 +24,12 @@ for, where a signed job runs, and what is trusted on whose word. One new switch,
   --force`, `'db:wipe'`, `migrate\:fresh` and `--quiet migrate:fresh` ran on `/_ops/command` and
   `/_ops/migrate`, because the check read the first word as it stood while the command line took
   the quotes and the backslash off.
-- A post to `/` is taken as a job only by an application that signs its jobs, and only when the
-  message carries a `brewless_signature`. Before, every container with an ops secret answered
-  any JSON object with a `payload` itself and wrote an id from that unchecked message in its log.
-  Such a post is now the application's own, and a dropped job is logged with the reason and
-  nothing the message says itself. The answers for a job that was signed are what they were.
+- A post to `/` is taken as a job only by an application that signs its jobs. Before, every
+  container with an ops secret answered any JSON object with a `payload` itself and wrote an id
+  from that unchecked message in its log. At an application that signs no jobs such a post is
+  now the application's own; a dropped job is logged with the reason and nothing the message
+  says itself. The answers at an application that signs are what they were, also for a message
+  without a signature: a `200` that says it was dropped, so a trigger does not send it again.
 - A signed job runs only when the queue it names (`brewless_queue`) is the application's own
   queue (`SQS_QUEUE`) or one of `BREWLESS_QUEUES`: with one `APP_KEY` in two environments, a job
   signed in one was accepted in the other. What is signed did not change, so jobs signed by 0.3.0
