@@ -11,7 +11,7 @@ homepage = "https://brewless.eu"
 documentation = "https://docs.rs/brewless-laravel"
 keywords = ["brewless", "laravel", "serverless", "deploy", "scaleway"]
 categories = ["web-programming", "web-programming::http-server"]
-include = ["src/**/*.rs", "tests/**/*.rs", "docs/*.md", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
+include = ["src/**/*.rs", "tests/**/*.rs", "docs/*.md", "testdata/*.json", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.toml"]
 
 [features]
 default = ["mail"]

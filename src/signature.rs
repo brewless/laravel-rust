@@ -329,6 +329,31 @@ mod tests {
         Envelope::new(job(), "default", 0).stamp(&key(), 1_764_630_000)
     }
 
+    /// The vectors the PHP package, this crate and the Go module share.
+    #[test]
+    fn the_shared_vectors_hold() {
+        let vectors: Value = serde_json::from_str(include_str!("../testdata/signatures.json")).unwrap();
+        let text = |item: &Value, key: &str| item[key].as_str().unwrap().to_owned();
+
+        for item in vectors["derivations"].as_array().unwrap() {
+            let environment = text(item, "environment");
+            let key = SigningKey::derive_for(&text(item, "application_key"), Some(environment.as_str())).unwrap();
+            assert_eq!(key.0, text(item, "signing_key"));
+        }
+        for item in vectors["envelopes"].as_array().unwrap() {
+            let environment = text(item, "environment");
+            let key = SigningKey::derive_for(&text(item, "application_key"), Some(environment.as_str())).unwrap();
+            let queue = text(item, "queue");
+            let mut envelope = Envelope::new(text(item, "payload"), &queue, u32::try_from(item["attempts"].as_u64().unwrap()).unwrap());
+            if queue.is_empty() {
+                envelope.queue = None;
+            }
+            envelope.available_at = item["available_at"].as_u64().unwrap();
+            let signed = envelope.stamp(&key, item["signed_at"].as_u64().unwrap());
+            assert_eq!(signed.signature.as_deref(), Some(text(item, "signature").as_str()));
+        }
+    }
+
     #[test]
     fn hmac_sha256_is_the_known_one() {
         // RFC 4231, test case 2.
