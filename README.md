@@ -189,10 +189,19 @@ from where it came from.
 
 ### Edge cache (`CacheAtEdge`)
 
-A GET or HEAD without `Cookie` and `Authorization`, answered with 200, 301, 308, 404 or 410,
-without `Set-Cookie`, without a `Cache-Control` of its own and varying on nothing (but
-`Accept-Encoding`), gets `Cache-Control: public, max-age=0, s-maxage=<seconds>`. Never on
-`/_ops/*`.
+A GET or HEAD that does not say who is asking, answered with 200, 301, 308, 404 or 410, without
+`Set-Cookie`, without a `Cache-Control` of its own and varying on nothing (but
+`Accept-Encoding`), gets `Cache-Control: public, max-age=0, s-maxage=<seconds>`. A 404 for 60
+seconds at most. Never on `/_ops/*`.
+
+A request says who is asking with `Cookie`, with `Authorization`, or with a header whose name
+holds `auth`, `token`, `api-key`, `apikey`, `secret`, `session`, `signature`, `tenant` or `xsrf`,
+such as `X-Api-Key`; `X-Requested-With` and `X-Inertia` count too. Any other answer to a GET or
+HEAD that has no `Cache-Control` of its own gets `Cache-Control: no-cache, private`.
+
+> An answer that depends on something else, such as the visitor's address or `Accept-Language`,
+> looks the same for everybody to this middleware. Give it a `Cache-Control` or a `Vary` of its
+> own, and it is left alone.
 
 A page in the `web` group starts a session and sets its cookie, and Inertia's middleware adds
 `Vary: X-Inertia`; neither is kept. A public page opts out:

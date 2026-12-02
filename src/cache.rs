@@ -30,19 +30,37 @@ impl CacheAtEdge {
 
 impl Middleware for CacheAtEdge {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let anonymous = self.seconds > 0 && anonymous(request.method(), request.path(), request.headers());
+        let read = self.seconds > 0 && (request.method() == Method::GET || request.method() == Method::HEAD);
+        let anonymous = read && anonymous(request.method(), request.path(), request.headers());
         let mut response = next.run(request).await;
 
-        if anonymous
-            && same_for_everybody(response.status().as_u16(), response.headers())
-            && let Ok(value) = HeaderValue::try_from(header_value(self.seconds))
-        {
-            response.headers_mut().insert(header::CACHE_CONTROL, value);
+        if !read {
+            return Ok(response);
+        }
+
+        let status = response.status().as_u16();
+
+        if anonymous && same_for_everybody(status, response.headers()) {
+            if let Ok(value) = HeaderValue::try_from(header_value(lifetime(status, self.seconds))) {
+                response.headers_mut().insert(header::CACHE_CONTROL, value);
+            }
+        } else if !response.headers().contains_key(header::CACHE_CONTROL) {
+            // Not for everybody, and the application did not say: said here, so no setting of the
+            // edge decides whether it is kept.
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(NOT_KEPT));
         }
 
         Ok(response)
     }
 }
+
+/// What an answer to a GET or HEAD says when it is not kept and says nothing itself.
+pub const NOT_KEPT: &str = "no-cache, private";
+
+/// The longest a `404` is kept: an address that is not there yet may be there a minute later.
+pub const NOT_FOUND_SECONDS: u64 = 60;
 
 /// What a kept answer says.
 #[must_use]
@@ -50,14 +68,54 @@ pub fn header_value(seconds: u64) -> String {
     format!("public, max-age=0, s-maxage={seconds}")
 }
 
-/// Nothing in the request says who is asking: a GET or HEAD without cookies and without
-/// `Authorization`, and not for the package's own routes.
+/// How long an answer of this status is kept.
+#[must_use]
+pub fn lifetime(status: u16, seconds: u64) -> u64 {
+    if status == 404 {
+        seconds.min(NOT_FOUND_SECONDS)
+    } else {
+        seconds
+    }
+}
+
+/// Nothing in the request says who is asking: a GET or HEAD without cookies, without
+/// `Authorization` and without any other header that names the caller, and not for the package's
+/// own routes.
 #[must_use]
 pub fn anonymous(method: &Method, path: &str, headers: &HeaderMap) -> bool {
     (method == Method::GET || method == Method::HEAD)
         && !is_ops_path(path)
         && !headers.contains_key(header::COOKIE)
-        && !headers.contains_key(header::AUTHORIZATION)
+        && !headers.keys().any(|name| identifies(name.as_str()))
+}
+
+/// Whether a request header says who is asking, or asks for another form of the same address.
+///
+/// `Authorization` and `Proxy-Authorization`, and the names applications give a key or a token of
+/// their own (`X-Api-Key`, `X-Auth-Token`, `X-Session-Id`, `X-XSRF-TOKEN`, `X-Tenant`). Also
+/// `X-Requested-With` and `X-Inertia`, with which a script asks for data where a visitor gets a
+/// page. Header names arrive in lower case.
+#[must_use]
+pub fn identifies(name: &str) -> bool {
+    const PARTS: [&str; 9] = [
+        "auth",
+        "token",
+        "api-key",
+        "apikey",
+        "secret",
+        "session",
+        "signature",
+        "tenant",
+        "xsrf",
+    ];
+    const WHOLE: [&str; 2] = ["x-requested-with", "x-inertia"];
+
+    // The edge's own proof is the edge's, not the visitor's.
+    if name.starts_with("x-brewless-") {
+        return false;
+    }
+
+    WHOLE.contains(&name) || PARTS.iter().any(|part| name.contains(part))
 }
 
 /// The answer is one of the kept statuses, sets no cookie, carries no `Cache-Control` of the
@@ -119,6 +177,51 @@ mod tests {
             "/",
             &headers(&[("authorization", "Bearer x")])
         ));
+    }
+
+    #[test]
+    fn a_key_or_a_token_under_a_name_of_the_applications_own_says_who_asks() {
+        for name in [
+            "x-api-key",
+            "x-auth-token",
+            "proxy-authorization",
+            "x-csrf-token",
+            "x-xsrf-token",
+            "x-session-id",
+            "x-tenant",
+            "x-hub-signature-256",
+            "x-requested-with",
+            "x-inertia",
+        ] {
+            assert!(identifies(name), "{name}");
+            assert!(!anonymous(&Method::GET, "/api/me", &headers(&[(name, "x")])), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_every_browser_and_the_edge_send_does_not() {
+        for name in [
+            "accept",
+            "accept-language",
+            "user-agent",
+            "referer",
+            "cdn-host",
+            "cdn-requestid",
+            "x-forwarded-for",
+            "x-brewless-edge",
+            "x-brewless-edge-token",
+            "if-none-match",
+        ] {
+            assert!(!identifies(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_not_there_is_kept_for_a_minute_at_most() {
+        assert_eq!(lifetime(404, 3600), 60);
+        assert_eq!(lifetime(404, 30), 30);
+        assert_eq!(lifetime(200, 3600), 3600);
+        assert_eq!(lifetime(410, 3600), 3600);
     }
 
     #[test]

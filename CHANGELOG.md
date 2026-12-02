@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.1 - 2026-12-02
+
+The edge keeps less: three changes to `CacheAtEdge` after a security review (BL-418). Update if
+your application tells callers apart by anything other than a cookie or `Authorization`.
+
+### Changed
+
+- A request that says who is asking under a name of the application's own is not anonymous any
+  more: a header whose name holds `auth`, `token`, `api-key`, `apikey`, `secret`, `session`,
+  `signature`, `tenant` or `xsrf` (`X-Api-Key`, `X-Auth-Token`, `X-XSRF-TOKEN`, …), and
+  `X-Requested-With` and `X-Inertia`. Before, only `Cookie` and `Authorization` counted, so the
+  answer to `GET /api/me` with `X-Api-Key` was marked public and kept for every visitor.
+- A `404` is kept for 60 seconds at most, not for the whole of `BREWLESS_EDGE_CACHE`: an address
+  that is not there yet may be there a minute later.
+- An answer to a GET or HEAD that is not marked and has no `Cache-Control` of its own gets
+  `Cache-Control: no-cache, private`, so no setting of the edge decides whether it is kept. A
+  `Cache-Control` the application sets is still never touched. With `BREWLESS_EDGE_CACHE=0`
+  nothing is added, as before.
+
+An answer that depends on something the request does not show, such as the visitor's address or
+`Accept-Language`, still has to say so itself, with `Cache-Control` or `Vary`.
+
 ## 0.3.0 - 2026-12-02
 
 The worker sleeps: a queue at Scaleway Queues calls it when a job arrives (BL-411).

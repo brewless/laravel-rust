@@ -996,21 +996,30 @@ async fn public_answers_are_kept_at_the_edge() {
         .await
         .assert_ok()
         .assert_header("cache-control", "public, max-age=0, s-maxage=3600");
+    // An address that is not there may be there a minute later.
     app.get("/nowhere")
         .await
         .assert_status(404)
-        .assert_header("cache-control", "public, max-age=0, s-maxage=3600");
+        .assert_header("cache-control", "public, max-age=0, s-maxage=60");
 
+    // Whoever says who they are gets an answer the edge may not keep, said out loud.
     app.get("/hello")
         .header("cookie", "a=b")
         .await
         .assert_ok()
-        .assert_header_missing("cache-control");
+        .assert_header("cache-control", "no-cache, private");
     app.get("/hello")
         .token("abc")
         .await
         .assert_ok()
-        .assert_header_missing("cache-control");
+        .assert_header("cache-control", "no-cache, private");
+    for name in ["x-api-key", "x-auth-token", "x-requested-with"] {
+        app.get("/hello")
+            .header(name, "abc")
+            .await
+            .assert_ok()
+            .assert_header("cache-control", "no-cache, private");
+    }
     app.get("/private")
         .await
         .assert_ok()
@@ -1138,7 +1147,10 @@ mod signed_jobs {
         assert_eq!(app.config().queue.default, "sqs");
         // Nothing of the queue's key or the signing key is printed.
         let printed = format!("{:?}", app.config().queue);
-        assert!(!printed.contains("queue-secret") && !printed.contains("c2Vj"), "{printed}");
+        assert!(
+            !printed.contains("queue-secret") && !printed.contains("c2Vj"),
+            "{printed}"
+        );
     }
 
     #[tokio::test]
@@ -1154,7 +1166,10 @@ mod signed_jobs {
             let app = signing(&extra);
 
             assert!(
-                matches!(app.config().queue.connections.get("sqs"), Some(ConnectionConfig::Sqs(_))),
+                matches!(
+                    app.config().queue.connections.get("sqs"),
+                    Some(ConnectionConfig::Sqs(_))
+                ),
                 "{extra:?}"
             );
         }
@@ -1171,13 +1186,19 @@ mod signed_jobs {
 
             response.assert_ok();
             assert_eq!(status["signed_jobs"], json!(true));
-            assert_eq!(status["schedule"][0], json!({ "expression": "0 * * * *", "timezone": "UTC", "task": "inspire" }));
+            assert_eq!(
+                status["schedule"][0],
+                json!({ "expression": "0 * * * *", "timezone": "UTC", "task": "inspire" })
+            );
             assert!(status.get("tasks").is_none(), "{status}");
             assert_eq!(status["jobs_waiting"], json!(0));
         }
 
         // Once per container: jobs of a release that did not sign yet are read from the queue itself.
-        assert_eq!(workers(&processes), ["queue:work --stop-when-empty --max-time=10 --no-interaction"]);
+        assert_eq!(
+            workers(&processes),
+            ["queue:work --stop-when-empty --max-time=10 --no-interaction"]
+        );
     }
 
     #[tokio::test]
@@ -1186,8 +1207,14 @@ mod signed_jobs {
         let processes = fake_console(&app, "").await;
         let message = signed(0).write();
 
-        let first = app.post("/").header("content-type", "application/json").body(message.clone()).await;
-        first.assert_ok().assert_json_fragment(json!({ "ok": true, "job": "Send", "state": "done" }));
+        let first = app
+            .post("/")
+            .header("content-type", "application/json")
+            .body(message.clone())
+            .await;
+        first
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "job": "Send", "state": "done" }));
         assert!(first.json()["seconds"].is_f64());
 
         // The provider delivering it again, or someone posting what they saw.
@@ -1212,18 +1239,28 @@ mod signed_jobs {
                 "queue:work --stop-when-empty --queue=acme-shop-test --no-interaction",
             ]
         );
-        assert!(processes.ran()[0].env("BREWLESS_QUEUE_DELIVERY").is_some(), "the worker is handed the message");
+        assert!(
+            processes.ran()[0].env("BREWLESS_QUEUE_DELIVERY").is_some(),
+            "the worker is handed the message"
+        );
     }
 
     #[tokio::test]
     async fn a_job_whose_signature_does_not_hold_is_answered_and_never_run() {
         let app = signing(&[]);
         let processes = fake_console(&app, "").await;
-        let tampered = Envelope { payload: JOB.replace("Send", "Wipe"), ..signed(0) };
-        let another = Envelope::new(JOB.to_owned(), "acme-shop-test", 0)
-            .stamp(&SigningKey::derive("base64:another-key").unwrap(), brewless_laravel::signature::now());
-        let old = Envelope::new(JOB.to_owned(), "acme-shop-test", 0)
-            .stamp(&SigningKey::derive(APP_KEY).unwrap(), brewless_laravel::signature::now() - 3700);
+        let tampered = Envelope {
+            payload: JOB.replace("Send", "Wipe"),
+            ..signed(0)
+        };
+        let another = Envelope::new(JOB.to_owned(), "acme-shop-test", 0).stamp(
+            &SigningKey::derive("base64:another-key").unwrap(),
+            brewless_laravel::signature::now(),
+        );
+        let old = Envelope::new(JOB.to_owned(), "acme-shop-test", 0).stamp(
+            &SigningKey::derive(APP_KEY).unwrap(),
+            brewless_laravel::signature::now() - 3700,
+        );
         // What a release that did not sign yet left on the queue, as the framework's own driver wrote it.
         let unsigned = json!({ "payload": JOB }).to_string();
 
@@ -1255,7 +1292,11 @@ mod signed_jobs {
         // No ops secret: the container that serves visitors. The post is the application's own.
         let web = signing(&[("BREWLESS_OPS_SECRET", "")]);
         let message = signed(0).write();
-        web.post("/").body(message.clone()).await.assert_ok().assert_see("brewless_signature");
+        web.post("/")
+            .body(message.clone())
+            .await
+            .assert_ok()
+            .assert_see("brewless_signature");
 
         let worker = signing(&[]);
         let _console = fake_console(&worker, "").await;
@@ -1274,7 +1315,10 @@ async fn a_job_delivered_to_an_application_that_does_not_sign_is_dropped() {
     let processes = fake_console(&app, "").await;
 
     app.post("/")
-        .body(json!({ "payload": "{\"id\":\"1\",\"job\":\"app::jobs::Send\"}", "brewless_signature": "0".repeat(64) }).to_string())
+        .body(
+            json!({ "payload": "{\"id\":\"1\",\"job\":\"app::jobs::Send\"}", "brewless_signature": "0".repeat(64) })
+                .to_string(),
+        )
         .await
         .assert_ok()
         .assert_json(json!({ "ok": false, "dropped": true }));
