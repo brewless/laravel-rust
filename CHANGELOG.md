@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 - 2026-12-02
+
+A signed job is bound to its environment (BL-418).
+
+### Changed
+
+- The key jobs are signed with is derived from the application key and the environment
+  (`BREWLESS_ENVIRONMENT`, which Brewless gives every container of an environment). A job signed
+  on test is refused on production, even with the same `APP_KEY` and a queue of the same name.
+  Before, only the queue name told them apart. Off Brewless, without `BREWLESS_ENVIRONMENT`, the
+  key is the one 0.3 used. The signing driver and the delivery route read the key from the same
+  place (`signature::keys_of`), so both sides always agree.
+- `signature::keys` takes the environment as a third argument. `SigningKey::derive_for` derives
+  the key of one environment; `SigningKey::derive` is the key without one, as before.
+
+### Upgrading
+
+**A job that 0.3 signed and that is still on the queue when the new release goes live fails
+once:** its signature does not hold under the new key, so it is answered with a `200` that says
+it was dropped, with a warning in the log, and does not run. Deploy when the queue is empty, or
+dispatch such jobs again. The same happens once on the first deploy after Brewless starts giving
+`BREWLESS_ENVIRONMENT` to every container, for an environment that did not have it before.
+
 ## 0.3.2 - 2026-12-02
 
 The rest of the security review (BL-418): what an ops call may run, what a post to `/` is taken

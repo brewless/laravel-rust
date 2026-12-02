@@ -1586,6 +1586,41 @@ mod signed_jobs {
     }
 
     #[tokio::test]
+    async fn a_job_signed_in_another_environment_with_the_same_key_and_queue_is_dropped() {
+        // Test and production with one APP_KEY and a queue of the same name: only the
+        // environment Brewless names in every container tells them apart.
+        let app = signing(&[("BREWLESS_ENVIRONMENT", "01kbproduction")]);
+        let processes = fake_console(&app, "").await;
+        let sign = |key: SigningKey| {
+            Envelope::new(JOB.to_owned(), "acme-shop-test", 0)
+                .stamp(&key, brewless_laravel::signature::now())
+                .write()
+        };
+
+        for foreign in [
+            SigningKey::derive_for(APP_KEY, Some("01kbtest")).unwrap(),
+            // Signed where the environment was not known: a release of the package before it.
+            SigningKey::derive(APP_KEY).unwrap(),
+        ] {
+            app.post("/")
+                .body(sign(foreign))
+                .await
+                .assert_ok()
+                .assert_json(json!({ "ok": false, "dropped": true }));
+        }
+
+        assert_eq!(workers(&processes), Vec::<String>::new());
+
+        app.post("/")
+            .body(sign(SigningKey::derive_for(APP_KEY, Some("01kbproduction")).unwrap()))
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "state": "done" }));
+
+        assert_eq!(workers(&processes).len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_job_does_not_run_while_the_cache_cannot_say_whether_it_ran_before() {
         // A cache in a database that is not there.
         let app = signing(&[("CACHE_STORE", "database")]);

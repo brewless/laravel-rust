@@ -6,6 +6,11 @@
 //! application has, and a delivered message is only ever run when its signature holds. The same
 //! contract as the PHP package `brewless/laravel`, in the same names.
 //!
+//! On Brewless the key is derived from the application key and the environment
+//! (`BREWLESS_ENVIRONMENT`, which Brewless gives every container of an environment), so a job
+//! signed in one environment never holds in another, even when both have the same `APP_KEY` and
+//! name their queue alike. Without that variable the key comes from the application key alone.
+//!
 //! A message on the queue is one JSON object:
 //!
 //! ```json
@@ -226,12 +231,26 @@ impl std::fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
-    /// Derive the signing key from an application key; `None` from an empty one.
+    /// Derive the signing key from an application key alone, as off Brewless; `None` from an
+    /// empty one.
     #[must_use]
     pub fn derive(application_key: &str) -> Option<Self> {
-        let application_key = application_key.trim();
+        Self::derive_for(application_key, None)
+    }
 
-        (!application_key.is_empty()).then(|| Self(hmac_hex(application_key.as_bytes(), PURPOSE.as_bytes())))
+    /// Derive the signing key of one environment from an application key: the environment is
+    /// mixed in, so two environments with the same application key sign differently. Without an
+    /// environment (or an empty one) the key is the one [`SigningKey::derive`] gives. `None` from
+    /// an empty application key.
+    #[must_use]
+    pub fn derive_for(application_key: &str, environment: Option<&str>) -> Option<Self> {
+        let application_key = application_key.trim();
+        let purpose = match environment.map(str::trim).filter(|environment| !environment.is_empty()) {
+            Some(environment) => format!("{PURPOSE}\nenvironment:{environment}"),
+            None => PURPOSE.to_owned(),
+        };
+
+        (!application_key.is_empty()).then(|| Self(hmac_hex(application_key.as_bytes(), purpose.as_bytes())))
     }
 
     fn sign(&self, subject: &str) -> String {
@@ -239,17 +258,28 @@ impl SigningKey {
     }
 }
 
-/// The keys of an application: the one in force first, then the ones before a rotation
-/// (`APP_PREVIOUS_KEYS`). Empty without an application key: then no job is signed.
+/// The keys of an application in one environment (`BREWLESS_ENVIRONMENT`, `None` off Brewless):
+/// the one in force first, then the ones before a rotation (`APP_PREVIOUS_KEYS`). Empty without
+/// an application key: then no job is signed.
 #[must_use]
-pub fn keys(current: Option<&str>, previous: &[String]) -> Vec<SigningKey> {
-    let Some(current) = current.and_then(SigningKey::derive) else {
+pub fn keys(current: Option<&str>, previous: &[String], environment: Option<&str>) -> Vec<SigningKey> {
+    let Some(current) = current.and_then(|key| SigningKey::derive_for(key, environment)) else {
         return Vec::new();
     };
 
     std::iter::once(current)
-        .chain(previous.iter().filter_map(|key| SigningKey::derive(key)))
+        .chain(previous.iter().filter_map(|key| SigningKey::derive_for(key, environment)))
         .collect()
+}
+
+/// The keys of the application being configured or run: its application keys, in its
+/// environment. What the signing driver signs with and what a delivered job is checked against,
+/// so both sides always agree.
+#[must_use]
+pub fn keys_of(config: &laravel::config::Config) -> Vec<SigningKey> {
+    let environment = crate::config::BrewlessConfig::of(config).environment;
+
+    keys(config.app.key.as_deref(), &config.app.previous_keys, environment.as_deref())
 }
 
 /// HMAC-SHA256 as lowercase hex.
@@ -363,10 +393,43 @@ mod tests {
     }
 
     #[test]
+    fn a_job_signed_in_another_environment_does_not_hold_with_the_same_application_key() {
+        let application_key = "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=";
+        let test = SigningKey::derive_for(application_key, Some("01kbtest")).unwrap();
+        let production = SigningKey::derive_for(application_key, Some("01kbproduction")).unwrap();
+        let on_test = Envelope::new(job(), "default", 0).stamp(&test, 1_764_630_000);
+
+        assert!(on_test.holds(std::slice::from_ref(&test)));
+        assert!(!on_test.holds(std::slice::from_ref(&production)));
+        // Nor where the environment is not known, nor the other way round.
+        assert!(!on_test.holds(&[key()]));
+        assert!(!signed().holds(&[test]));
+    }
+
+    #[test]
+    fn without_an_environment_the_key_is_the_application_keys_alone() {
+        assert_eq!(SigningKey::derive_for("new", None), SigningKey::derive("new"));
+        assert_eq!(SigningKey::derive_for("new", Some(" ")), SigningKey::derive("new"));
+        assert_eq!(SigningKey::derive_for("new", Some(" env ")), SigningKey::derive_for("new", Some("env")));
+        assert_ne!(SigningKey::derive_for("new", Some("env")), SigningKey::derive("new"));
+        assert_eq!(SigningKey::derive_for("", Some("env")), None);
+    }
+
+    #[test]
+    fn the_keys_before_a_rotation_are_bound_to_the_environment_too() {
+        let keys = keys(Some("new"), &["old".to_owned()], Some("env"));
+
+        let bound = |key: &str| SigningKey::derive_for(key, Some("env")).unwrap();
+
+        assert_eq!(keys, [bound("new"), bound("old")]);
+        assert!(!keys.contains(&SigningKey::derive("old").unwrap()));
+    }
+
+    #[test]
     fn the_keys_are_the_one_in_force_and_those_before_it() {
-        assert_eq!(keys(None, &["old".to_owned()]), []);
-        assert_eq!(keys(Some(" "), &[]), []);
-        assert_eq!(keys(Some("new"), &["old".to_owned(), String::new()]).len(), 2);
+        assert_eq!(keys(None, &["old".to_owned()], None), []);
+        assert_eq!(keys(Some(" "), &[], Some("env")), []);
+        assert_eq!(keys(Some("new"), &["old".to_owned(), String::new()], None).len(), 2);
         assert_ne!(SigningKey::derive("new"), SigningKey::derive("old"));
         assert!(!format!("{:?}", key()).contains("c2Vj"));
     }

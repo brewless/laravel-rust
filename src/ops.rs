@@ -84,7 +84,7 @@ impl Middleware for OpsRoutes {
             if queue::signs_jobs(&config)
                 && let Some(envelope) = Envelope::read(&message)
             {
-                let keys = signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
+                let keys = signature::keys_of(&config);
                 let (status, body) = delivery::receive(&message, &envelope, &keys).await;
 
                 return Ok(answer(status, body));
