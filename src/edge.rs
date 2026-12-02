@@ -3,7 +3,12 @@
 //! The edge (bunny.net) reaches the container on the container's own address and sends the
 //! hostname the visitor asked for in `Cdn-Host` (or `X-Forwarded-Host`), together with the shared
 //! edge secret in `X-Brewless-Edge`. Only with that secret is the hostname believed, and only for
-//! the application's own domains and their subdomains.
+//! the application's own domains and their subdomains. When the edge names the hostname in
+//! `Cdn-Host`, that is the only name read: `X-Forwarded-Host` is the edge's word only when
+//! `Cdn-Host` is not there.
+//!
+//! The container's own address answers too, for whoever knows it. With `BREWLESS_REQUIRE_EDGE`
+//! it answers visitors only through the edge: see [`RequireEdge`].
 //!
 //! # What the framework made of the request, and what is done about it
 //!
@@ -30,10 +35,11 @@ use std::sync::{Arc, OnceLock};
 
 use laravel::axum::Router;
 use laravel::axum::extract::ConnectInfo;
-use laravel::http::{HeaderValue, Middleware, Next, Request, Response, header};
+use laravel::http::{HeaderValue, Method, Middleware, Next, Request, Response, header};
 use tower_service::Service;
 
 use crate::config::{BrewlessConfig, EDGE_HOST_HEADER, EDGE_SECRET_HEADER, without_port};
+use crate::ops::FromOps;
 use crate::secret;
 
 /// The proxies between a visitor and the application that are not the visitor: the container's
@@ -175,12 +181,14 @@ impl TrustEdge {
                 .header(EDGE_SECRET_HEADER)
                 .is_some_and(|given| secret::accepted(&config.edge_secrets, given));
 
-        // The edge names the visitor's hostname in a header of its own, or as a proxy does.
+        // The edge names the visitor's hostname in a header of its own, or as a proxy does. Its
+        // own header is the edge's word: with it there, what a proxy header says is never read,
+        // whoever wrote it.
         let host = if from_edge {
-            request
-                .header(EDGE_HOST_HEADER)
-                .and_then(|host| edge_host(host, &config.domains))
-                .or_else(|| first_value(request, "x-forwarded-host").and_then(|host| edge_host(&host, &config.domains)))
+            match request.header(EDGE_HOST_HEADER) {
+                Some(named) => edge_host(named, &config.domains),
+                None => first_value(request, "x-forwarded-host").and_then(|host| edge_host(&host, &config.domains)),
+            }
         } else {
             None
         };
@@ -229,6 +237,40 @@ impl TrustEdge {
 
         // The secret has done its job; nothing further down needs to see it.
         request.headers_mut().remove(EDGE_SECRET_HEADER);
+    }
+}
+
+/// The path the provider and Brewless ask on whether the container is up.
+pub const HEALTH_PATH: &str = "/up";
+
+/// The global middleware that answers visitors only through the edge, for an application that
+/// asks for it with `BREWLESS_REQUIRE_EDGE=true` and has an edge secret.
+///
+/// Without it the container's own address answers whoever knows it, past the edge's firewall and
+/// limits. With it a request that did not carry the edge secret gets a `421`, unless it is one of
+/// the calls that never come through the edge:
+///
+/// - the health check on [`HEALTH_PATH`];
+/// - a call with the ops secret, a trigger of the provider and a signed job on `POST /`:
+///   [`OpsRoutes`](crate::OpsRoutes) stands in front of this middleware and answers those itself,
+///   and marks the ones it passes on;
+/// - a request on the test address Brewless gave the environment, which has no edge.
+#[derive(Debug, Clone, Copy)]
+pub struct RequireEdge;
+
+impl Middleware for RequireEdge {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let health = matches!(*request.method(), Method::GET | Method::HEAD) && request.path() == HEALTH_PATH;
+
+        if health
+            || request.extension::<FromEdge>().is_some()
+            || request.extension::<OnPreview>().is_some()
+            || request.extension::<FromOps>().is_some()
+        {
+            return Ok(next.run(request).await);
+        }
+
+        Ok(Response::new("Misdirected Request").with_status(421))
     }
 }
 

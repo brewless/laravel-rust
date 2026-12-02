@@ -17,14 +17,16 @@
 //! }
 //! ```
 //!
-//! The provider adds four global middleware, in this order, in front of the framework's own:
+//! The provider adds these global middleware, in this order, in front of the framework's own:
 //!
 //! 1. [`TrustEdge`]: believes the hostname, scheme and address the edge reports, with the edge
 //!    secret and only then.
 //! 2. [`PreviewHost`]: keeps the test address of an environment out of search engines.
 //! 3. [`OpsRoutes`]: answers the release, command, schedule, queue and status routes for
 //!    Brewless, with the ops secret and only then.
-//! 4. [`CacheAtEdge`]: lets the edge keep the answers that are the same for everybody.
+//! 4. [`RequireEdge`], only with `BREWLESS_REQUIRE_EDGE=true`: answers visitors through the edge
+//!    and nowhere else.
+//! 5. [`CacheAtEdge`]: lets the edge keep the answers that are the same for everybody.
 //!
 //! It also hands the framework's `sqs` queue connection the key of a queue at Scaleway, and
 //! (feature `mail`, on by default) adds the `smtp` mailer Scaleway Transactional Email needs.
@@ -57,7 +59,7 @@ use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 
 pub use crate::cache::CacheAtEdge;
 pub use crate::config::BrewlessConfig;
-pub use crate::edge::{EdgeGate, FromEdge, OnPreview, TrustEdge, VisitorAddress};
+pub use crate::edge::{EdgeGate, FromEdge, OnPreview, RequireEdge, TrustEdge, VisitorAddress};
 pub use crate::ops::{FromOps, OpsRoutes};
 pub use crate::preview::PreviewHost;
 
@@ -99,6 +101,7 @@ impl ServiceProvider for BrewlessServiceProvider {
         // In production the framework answers only for the host of APP_URL and its subdomains.
         // An application on Brewless answers for every domain of the environment, for the
         // container's own address, and for the test address Brewless gave the environment.
+        // Off Brewless it answers for its own domains and nothing the package adds.
         middleware.trust_hosts(hosts);
 
         // At Scaleway every request arrives from a proxy on 127.0.0.1, with the addresses of the
@@ -109,8 +112,12 @@ impl ServiceProvider for BrewlessServiceProvider {
             middleware.trust_proxies(edge::CONTAINER_NETWORKS);
         }
 
-        // Prepended in reverse: the edge first, then the test address, the ops routes, the edge cache.
+        // Prepended in reverse: the edge first, then the test address, the ops routes, the edge
+        // alone when that was asked for, the edge cache.
         middleware.prepend(CacheAtEdge::new(config.edge_cache));
+        if config.requires_edge() {
+            middleware.prepend(RequireEdge);
+        }
         middleware.prepend(OpsRoutes::new(Arc::clone(&config)));
         middleware.prepend(PreviewHost);
         middleware.prepend(TrustEdge::new(config, gate));
@@ -150,7 +157,9 @@ pub fn behind_edge(application: &Application) {
 }
 
 /// The hosts the application answers for: its own domains and the host of `APP_URL`, each with
-/// its subdomains, the container's own address at Scaleway, and the names under the test domains.
+/// its subdomains, and on Brewless ([`BrewlessConfig::on_brewless`]) the container's own address
+/// at Scaleway and the names under the test domains. An application that runs somewhere else
+/// answers only for what it named itself.
 #[must_use]
 pub fn trusted_hosts(config: &BrewlessConfig, app_url: &str) -> Vec<String> {
     let mut hosts = Vec::new();
@@ -165,12 +174,14 @@ pub fn trusted_hosts(config: &BrewlessConfig, app_url: &str) -> Vec<String> {
         trust(domain);
     }
 
-    for region in CONTAINER_REGIONS {
-        trust(format!("*.functions.fnc.{region}.scw.cloud"));
-    }
+    if config.on_brewless() {
+        for region in CONTAINER_REGIONS {
+            trust(format!("*.functions.fnc.{region}.scw.cloud"));
+        }
 
-    for domain in &config.preview_domains {
-        trust(format!("*.{domain}"));
+        for domain in &config.preview_domains {
+            trust(format!("*.{domain}"));
+        }
     }
 
     hosts
@@ -182,6 +193,7 @@ mod tests {
 
     fn config(domains: &[&str]) -> BrewlessConfig {
         BrewlessConfig {
+            release: Some("174".to_owned()),
             domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
             preview_domains: vec!["brewless.dev".to_owned()],
             ..BrewlessConfig::default()
@@ -205,6 +217,20 @@ mod tests {
                 "*.functions.fnc.it-mil.scw.cloud",
                 "*.brewless.dev",
             ]
+        );
+    }
+
+    #[test]
+    fn off_brewless_only_the_applications_own_domains_are_trusted() {
+        let elsewhere = BrewlessConfig {
+            release: None,
+            ..config(&["example.com"])
+        };
+
+        assert!(!elsewhere.on_brewless());
+        assert_eq!(
+            trusted_hosts(&elsewhere, "https://app.example.org"),
+            ["*.example.com", "example.com", "*.app.example.org", "app.example.org"]
         );
     }
 

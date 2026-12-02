@@ -63,6 +63,8 @@ pub struct BrewlessConfig {
     /// `BREWLESS_PREVIEW_DOMAINS` (`brewless.dev`), comma separated: a name under one of these
     /// is the test address Brewless gave the environment.
     pub preview_domains: Vec<String>,
+    /// `BREWLESS_REQUIRE_EDGE` (off): with an edge secret, answer visitors only through the edge.
+    pub require_edge: bool,
     /// `BREWLESS_QUEUES`, comma separated: the queues the application puts jobs on next to the
     /// one Brewless gave it. A signed job that names any other queue is not run.
     pub queues: Vec<String>,
@@ -97,6 +99,7 @@ impl BrewlessConfig {
                 &env.get::<String>("BREWLESS_PREVIEW_DOMAINS")
                     .unwrap_or_else(|| PREVIEW_DOMAIN.to_owned()),
             ),
+            require_edge: text("BREWLESS_REQUIRE_EDGE").is_some_and(|value| is_on(&value)),
             queues: text("BREWLESS_QUEUES").map_or_else(Vec::new, |queues| {
                 queues
                     .split(',')
@@ -105,6 +108,13 @@ impl BrewlessConfig {
                     .collect()
             }),
         }
+    }
+
+    /// Whether visitors are answered only through the edge: asked for with
+    /// `BREWLESS_REQUIRE_EDGE`, and there is an edge secret to tell the edge by.
+    #[must_use]
+    pub fn requires_edge(&self) -> bool {
+        self.require_edge && !self.edge_secrets.is_empty()
     }
 
     /// Whether the application runs on Brewless: it was given a secret or a release number.
@@ -143,6 +153,7 @@ impl fmt::Debug for BrewlessConfig {
             .field("domains", &self.domains)
             .field("edge_cache", &self.edge_cache)
             .field("preview_domains", &self.preview_domains)
+            .field("require_edge", &self.require_edge)
             .field("queues", &self.queues)
             .finish()
     }
@@ -157,6 +168,12 @@ impl fmt::Debug for BrewlessConfig {
 pub fn set_or_empty(env: &Env, key: &str) -> Option<String> {
     env.get::<String>(key)
         .or_else(|| std::env::var_os(key).map(|value| value.to_string_lossy().trim().to_owned()))
+}
+
+/// Whether a switch is on: `true`, `1`, `on` or `yes`. Anything else leaves it off.
+#[must_use]
+pub fn is_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes")
 }
 
 /// The application's own domains: `BREWLESS_DOMAINS`, or the host of `APP_URL`.
@@ -313,6 +330,23 @@ mod tests {
         assert!(!BrewlessConfig::from_env(&Env::from_iter([("APP_KEY", "")]), "").on_brewless());
         assert!(BrewlessConfig::from_env(&Env::from_iter([("RELEASE", "12")]), "").on_brewless());
         assert!(BrewlessConfig::from_env(&Env::from_iter([("BREWLESS_OPS_SECRET", "x")]), "").on_brewless());
+    }
+
+    #[test]
+    fn the_edge_is_required_only_when_asked_and_with_a_secret() {
+        let config = |vars: &[(&str, &str)]| BrewlessConfig::from_env(&Env::from_iter(vars.iter().copied()), "");
+
+        assert!(!config(&[("BREWLESS_EDGE_SECRET", "one")]).requires_edge());
+        assert!(!config(&[("BREWLESS_REQUIRE_EDGE", "true")]).requires_edge());
+        assert!(!config(&[("BREWLESS_EDGE_SECRET", "one"), ("BREWLESS_REQUIRE_EDGE", "false")]).requires_edge());
+        assert!(!config(&[("BREWLESS_EDGE_SECRET", "one"), ("BREWLESS_REQUIRE_EDGE", "maybe")]).requires_edge());
+
+        for on in ["true", "TRUE", "1", "on", "yes"] {
+            assert!(
+                config(&[("BREWLESS_EDGE_SECRET", "one"), ("BREWLESS_REQUIRE_EDGE", on)]).requires_edge(),
+                "{on}"
+            );
+        }
     }
 
     #[test]

@@ -825,6 +825,119 @@ async fn nobody_else_is_believed() {
         .assert_json_fragment(json!({ "host": CONTAINER, "from_edge": true }));
 }
 
+#[tokio::test]
+async fn with_the_edges_own_header_a_proxy_header_names_no_host() {
+    let app = app_behind_edge(&[]);
+
+    // Cdn-Host is there and names nothing of the application: X-Forwarded-Host does not stand in.
+    for named in ["evil.example.net", ""] {
+        app.get("/api/where")
+            .header("host", CONTAINER)
+            .header("cdn-host", named)
+            .header("x-forwarded-host", "other.example.org")
+            .header("x-brewless-edge", "edge-secret")
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "host": CONTAINER, "from_edge": true }));
+    }
+
+    // Without Cdn-Host the edge names the host as a proxy does.
+    app.get("/api/where")
+        .header("host", CONTAINER)
+        .header("x-forwarded-host", "other.example.org")
+        .header("x-brewless-edge", "edge-secret")
+        .await
+        .assert_ok()
+        .assert_json_fragment(json!({ "host": "other.example.org", "from_edge": true }));
+}
+
+#[tokio::test]
+async fn by_default_the_containers_own_address_answers_without_the_edge() {
+    for app in [app(&[]), app(&[("BREWLESS_REQUIRE_EDGE", "false")])] {
+        app.get("/api/hello").header("host", CONTAINER).await.assert_ok();
+        app.post("/").header("host", CONTAINER).body("mine").await.assert_ok();
+    }
+
+    // Asked for, but without an edge secret there is no edge to tell by.
+    app(&[("BREWLESS_REQUIRE_EDGE", "true"), ("BREWLESS_EDGE_SECRET", "(unset)")])
+        .get("/api/hello")
+        .header("host", CONTAINER)
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn with_require_edge_a_visitor_is_answered_through_the_edge_only() {
+    for app in [
+        app(&[("BREWLESS_REQUIRE_EDGE", "true")]),
+        app_behind_edge(&[("BREWLESS_REQUIRE_EDGE", "true")]),
+    ] {
+        let _console = fake_console(&app, "No failed jobs found.\n").await;
+
+        // Around the edge: the container's own address, or one of the application's own names.
+        for host in [CONTAINER, "proef.example.test"] {
+            app.get("/api/hello").header("host", host).await.assert_status(421);
+        }
+        app.get("/api/hello")
+            .header("host", CONTAINER)
+            .header("x-brewless-edge", "wrong")
+            .await
+            .assert_status(421);
+        app.post("/")
+            .header("host", CONTAINER)
+            .body("mine")
+            .await
+            .assert_status(421);
+        app.post("/")
+            .header("host", CONTAINER)
+            .json(json!({ "secret": "wrong", "task": "tick" }))
+            .await
+            .assert_status(421);
+        app.get("/_ops/status")
+            .header("host", CONTAINER)
+            .await
+            .assert_status(421);
+        app.post("/_ops/malware")
+            .header("host", CONTAINER)
+            .header("x-brewless-ops", "wrong")
+            .await
+            .assert_status(421);
+
+        // Through the edge.
+        app.get("/api/hello")
+            .header("host", CONTAINER)
+            .header("cdn-host", "proef.example.test")
+            .header("x-brewless-edge", "edge-secret")
+            .await
+            .assert_ok();
+
+        // What never comes through the edge: the health check, Brewless with the ops secret, a
+        // trigger of the provider, and the test address.
+        app.get("/up").header("host", CONTAINER).await.assert_ok();
+        app.get("/_ops/status")
+            .header("host", CONTAINER)
+            .header("x-brewless-ops", "test-secret")
+            .await
+            .assert_ok();
+        app.post("/_ops/malware")
+            .header("host", CONTAINER)
+            .header("x-brewless-ops", "test-secret")
+            .await
+            .assert_ok()
+            .assert_exact_json(json!({ "from_ops": true, "ops_secret_left": false }));
+        app.post("/")
+            .header("host", CONTAINER)
+            .json(json!({ "secret": "test-secret", "task": "schedule" }))
+            .await
+            .assert_ok();
+        app.get("/api/hello")
+            .header("host", "acme-shop-test.brewless.dev")
+            .await
+            .assert_ok()
+            .assert_header("x-robots-tag", "noindex, nofollow");
+    }
+}
+
 /// A request as Scaleway hands it to the container: from its proxy on 127.0.0.1, with the
 /// addresses of its own network behind the ones the edge wrote.
 const THROUGH_EDGE: &str = "203.0.113.7, 198.51.100.20, 100.96.2.162, 100.96.34.92";
@@ -1058,6 +1171,42 @@ async fn off_brewless_the_applications_own_proxies_stay() {
         .assert_json_fragment(
             json!({ "generated": "http://proef.example.test/x", "ip": "127.0.0.1", "visitor": null }),
         );
+}
+
+#[tokio::test]
+async fn off_brewless_only_the_applications_own_hosts_are_answered() {
+    // In production somewhere else: the container's address and the test address are nobody's.
+    let elsewhere = app(&[("BREWLESS_OPS_SECRET", "(unset)"), ("BREWLESS_EDGE_SECRET", "(unset)")]);
+
+    elsewhere
+        .get("/api/hello")
+        .header("host", "proef.example.test")
+        .await
+        .assert_ok();
+    elsewhere
+        .get("/api/hello")
+        .header("host", "www.other.example.org")
+        .await
+        .assert_ok();
+
+    for host in [CONTAINER, "acme-shop-test.brewless.dev"] {
+        elsewhere
+            .get("/api/hello")
+            .header("host", host)
+            .await
+            .assert_status(400);
+    }
+
+    // A release number is enough to be on Brewless.
+    let on_brewless = app(&[
+        ("BREWLESS_OPS_SECRET", "(unset)"),
+        ("BREWLESS_EDGE_SECRET", "(unset)"),
+        ("RELEASE", "174"),
+    ]);
+
+    for host in [CONTAINER, "acme-shop-test.brewless.dev"] {
+        on_brewless.get("/api/hello").header("host", host).await.assert_ok();
+    }
 }
 
 #[tokio::test]
@@ -1451,6 +1600,25 @@ mod signed_jobs {
             .assert_json(json!({ "ok": false }));
 
         assert_eq!(workers(&processes), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn with_require_edge_a_signed_job_still_reaches_the_worker() {
+        let app = signing(&[("BREWLESS_REQUIRE_EDGE", "true")]);
+        let _console = fake_console(&app, "").await;
+
+        app.post("/")
+            .header("host", CONTAINER)
+            .body(signed(0).write())
+            .await
+            .assert_ok()
+            .assert_json_fragment(json!({ "ok": true, "state": "done" }));
+        // One that was not signed is nobody's the edge did not let through.
+        app.post("/")
+            .header("host", CONTAINER)
+            .body(json!({ "payload": JOB }).to_string())
+            .await
+            .assert_status(421);
     }
 
     #[tokio::test]
