@@ -1,0 +1,67 @@
+{
+  "about": "Shared test vectors of brewless/laravel (PHP), brewless-laravel (Rust) and brewless/laravel-go. derivations: the signing key is HMAC-SHA256(key = the application key as written, message = \"brewless/queue-signature\" + (\"\\nenvironment:\" + the environment when there is one)), as lowercase hex; all three packages derive it so. envelopes: HMAC-SHA256(key = the signing key as hex text, message = \"brewless-queue-v1\\n{queue}\\n{attempts}\\n{signed_at}\\n{available_at}\\n{payload}\"), the envelope Rust and Go put on the queue; the PHP package signs its own job payload instead.",
+  "derivations": [
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "",
+      "signing_key": "47f1bcdf24ceccf2c435721862293d044db54024464ce0bbee6b5e6994024ed3"
+    },
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "production",
+      "signing_key": "c7e72e9b5659b00b98ca0280d3e9675d2cc0160c21aa7ee632f3b253ee4260e7"
+    },
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "test",
+      "signing_key": "2878d8f7f15ffca099152cb24d489a4106245710f85f0de2384083dc8e78f9d7"
+    },
+    {
+      "application_key": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "environment": "",
+      "signing_key": "098b79ab60020bb62dad61e4a3b70ef414fb1b261da96d03d890157f6c6b36d1"
+    },
+    {
+      "application_key": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "environment": "production",
+      "signing_key": "dc023995b499e313d796f598b2ca8499d49e2f29b5471e06b92add6620ba0502"
+    },
+    {
+      "application_key": "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "environment": "test",
+      "signing_key": "9b492500340708f2d26b98d98f2ed82c74d3ed03fd13e61ad9d2e4e9b815dc03"
+    }
+  ],
+  "envelopes": [
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "",
+      "queue": "default",
+      "attempts": 0,
+      "signed_at": 1764630000,
+      "available_at": 0,
+      "payload": "{\"version\":1,\"id\":\"01a2337c-a30c-7364-9a05-5d9884ab548e\",\"job\":\"app/jobs.Send\",\"data\":{\"to\":\"é/ü\"},\"dispatched_at\":1764630000}",
+      "signature": "c9f8f9c3969a59018a1c7df8945aba1158941db899c913e2c4eaf140e405ab5f"
+    },
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "production",
+      "queue": "brewless-shop-production",
+      "attempts": 2,
+      "signed_at": 1764633600,
+      "available_at": 1764640000,
+      "payload": "{\"job\":\"app/jobs.Report\",\"data\":{\"lines\":\"a\\nb\"}}",
+      "signature": "00b90aed58e2ba672b81de7e003c969b1cd2c0ef525652852d039e61b0d08971"
+    },
+    {
+      "application_key": "base64:c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3I=",
+      "environment": "test",
+      "queue": "",
+      "attempts": 0,
+      "signed_at": 1,
+      "available_at": 0,
+      "payload": "",
+      "signature": "266ac80b0c212c30fe4d4a39eeac170cd2b57a08373964ed554c99001709ca3d"
+    }
+  ]
+}
