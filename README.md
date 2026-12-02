@@ -12,7 +12,7 @@ Built and tested against `laravel-rust` 0.1.2 and 0.1.3. Rust 1.99 or newer.
 
 ```toml
 [dependencies]
-brewless-laravel = { version = "0.3.2", features = ["sqs"] }   # "sqs": see "Signed jobs"
+brewless-laravel = { version = "0.4.0", features = ["sqs"] }   # "sqs": see "Signed jobs"
 ```
 
 Two lines in the application. In `src/app.rs`, the provider:
@@ -116,7 +116,7 @@ worker has no `--tries`.
   "edge_secrets": 1,
   "now": "2026-12-01T21:17:40+00:00",
   "package": "brewless-laravel",
-  "package_version": "0.3.0",
+  "package_version": "0.4.0",
   "framework": "laravel-rust",
   "framework_version": "0.1.2"
 }
@@ -261,7 +261,7 @@ put on it, crons call the scheduler only at the moments of the schedule, and not
 the worker.
 
 ```toml
-brewless-laravel = { version = "0.3.2", features = ["sqs"] }
+brewless-laravel = { version = "0.4.0", features = ["sqs"] }
 ```
 
 The provider then puts a driver of its own (`brewless-sqs`) in the place of the framework's,
@@ -281,9 +281,11 @@ PHP package, in the same names.
 ```
 
 The signature is made with a key derived from the application key (`APP_KEY`), which every
-container of the application has; the ops secret is not used, because the container that serves
-visitors queues jobs too and does not have it. It covers the job, its queue, its attempts and the
-moment it was signed. After a rotation a job signed with one of `APP_PREVIOUS_KEYS` still runs.
+container of the application has, and the environment (`BREWLESS_ENVIRONMENT`, which Brewless
+gives every container of an environment); the ops secret is not used, because the container that
+serves visitors queues jobs too and does not have it. It covers the job, its queue, its attempts
+and the moment it was signed. After a rotation a job signed with one of `APP_PREVIOUS_KEYS` still
+runs. Without `BREWLESS_ENVIRONMENT`, off Brewless, the key comes from the application key alone.
 
 **What the queue delivers.** A queue trigger at Scaleway posts the message as it stands to `/`
 of the worker container, without any secret. A JSON object with the job as a string in `payload`
@@ -314,9 +316,10 @@ is tried again therefore goes back on its queue as a new message, one attempt fu
 again. A delay of more than 15 minutes, the most a queue at the provider takes, is written in the
 message, and a job that arrives early is put back for what is left.
 
-**A job runs where it was queued.** The signing key comes from the application key alone, so two
-environments with the same `APP_KEY` sign alike. A delivered job therefore runs only when the
-queue it names (`brewless_queue`) is this application's: the queue of the connection
+**A job runs where it was queued.** The signing key holds the environment, so a job signed in one
+environment does not hold in another, even when both have the same `APP_KEY` and name their queue
+alike. On top of that, a delivered job runs only when the queue it names (`brewless_queue`) is this
+application's: the queue of the connection
 (`SQS_QUEUE`, which Brewless names differently for every environment) or one of
 `BREWLESS_QUEUES`. An application that puts jobs on other queues than the one Brewless gave it
 (`.on_queue("mail")`) and has them delivered names those in `BREWLESS_QUEUES=mail,reports`.
@@ -410,6 +413,7 @@ message (`queued as <id>`) becomes the sent message's id. The mailer is added on
 | `BREWLESS_JOB_MAX_AGE` | Seconds a signed job is good for (3600). |
 | `BREWLESS_QUEUES` | Queues the application puts jobs on next to `SQS_QUEUE`, comma separated. A signed job that names any other queue is not run. |
 | `APP_KEY`, `APP_PREVIOUS_KEYS` | What jobs are signed with, through a key derived from them. |
+| `BREWLESS_ENVIRONMENT` | The environment, set by Brewless on every container. Mixed into the key jobs are signed with. |
 | `MAIL_HOST`, `MAIL_PORT` (587) | The mail server. Without `MAIL_HOST` there is no `smtp` mailer. |
 | `MAIL_USERNAME`, `MAIL_PASSWORD` | The sign-in. Both, or neither. |
 | `MAIL_SCHEME` (or `MAIL_ENCRYPTION`) | `smtps`/`ssl`: TLS from the first byte. `tls`/`starttls`: STARTTLS. `plain`/`none`: no encryption, only without a sign-in. |
@@ -431,7 +435,7 @@ Read by the framework itself and set by Brewless: `QUEUE_CONNECTION`, `SQS_PREFI
 | `sqs` | off | Signed jobs on a queue at Scaleway Queues (`aws-sdk-sqs`, which the framework's own `sqs` feature already brings). |
 | `s3` | off | `files::make_public` (`aws-sdk-s3`, which the framework's own `s3` feature already brings). |
 
-Without mail: `brewless-laravel = { version = "0.3.2", default-features = false }`.
+Without mail: `brewless-laravel = { version = "0.4.0", default-features = false }`.
 
 ## How it differs from brewless/laravel
 
@@ -440,7 +444,7 @@ Without mail: `brewless-laravel = { version = "0.3.2", default-features = false 
 | A command | Runs inside the request (`Artisan::call`). | Starts the application's own executable; a command that is not defined ends with the console's own error and exit code. |
 | Schedule time zone | `Europe/Amsterdam` unless `SCHEDULE_TIMEZONE` says otherwise. | Always `UTC`: the framework's scheduler has no time zone. `SCHEDULE_TIMEZONE` is not read. |
 | Queue tries | `--tries=3` on every call. | The job's own `tries`; the worker has no such option. |
-| Signed jobs (a queue trigger that delivers one job per call) | Always, on `sqs` and `database`. The job runs inside the request. | With the feature `sqs`, on `sqs`. The job runs with a worker of its own, started for that one message. The job is one string inside the message, so the signature does not depend on how the JSON is written. |
+| Signed jobs (a queue trigger that delivers one job per call) | Always, on `sqs` and `database`. The job runs inside the request. The key comes from `APP_KEY` alone. | With the feature `sqs`, on `sqs`. The job runs with a worker of its own, started for that one message. The job is one string inside the message, so the signature does not depend on how the JSON is written. The key comes from `APP_KEY` and `BREWLESS_ENVIRONMENT`. |
 | Jobs a release that did not sign left on the queue | Dropped. | Worked from the queue itself at the first status call, for ten seconds; what the queue delivers after that is the application's own post, not a job. |
 | A public file | `Storage::put($path, $contents, 'public')`. | `files::make_public($path)` after the write (feature `s3`). |
 | `failed[].failed_at`, heartbeats | The application's time zone. | UTC. |

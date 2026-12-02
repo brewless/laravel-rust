@@ -68,6 +68,10 @@ pub struct BrewlessConfig {
     /// `BREWLESS_QUEUES`, comma separated: the queues the application puts jobs on next to the
     /// one Brewless gave it. A signed job that names any other queue is not run.
     pub queues: Vec<String>,
+    /// `BREWLESS_ENVIRONMENT`: the environment, as Brewless names it in every container. Mixed
+    /// into the key jobs are signed with, so a job signed in one environment does not run in
+    /// another that has the same `APP_KEY`.
+    pub environment: Option<String>,
 }
 
 impl BrewlessConfig {
@@ -107,6 +111,9 @@ impl BrewlessConfig {
                     .filter(|queue| !queue.is_empty())
                     .collect()
             }),
+            environment: text("BREWLESS_ENVIRONMENT")
+                .map(|environment| environment.trim().to_owned())
+                .filter(|environment| !environment.is_empty()),
         }
     }
 
@@ -155,6 +162,7 @@ impl fmt::Debug for BrewlessConfig {
             .field("preview_domains", &self.preview_domains)
             .field("require_edge", &self.require_edge)
             .field("queues", &self.queues)
+            .field("environment", &self.environment)
             .finish()
     }
 }

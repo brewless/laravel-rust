@@ -41,7 +41,7 @@ pub fn configure(config: &mut Config, env: &Env) {
 fn sign(config: &mut Config, env: &Env) {
     let text = |key: &str| env.get::<String>(key).filter(|value| !value.is_empty());
     let off = text("BREWLESS_SIGNED_JOBS").is_some_and(|value| matches!(value.trim(), "false" | "0" | "off" | "no"));
-    let keys = crate::signature::keys(config.app.key.as_deref(), &config.app.previous_keys);
+    let keys = crate::signature::keys_of(config);
     let Some(ConnectionConfig::Sqs(sqs)) = config.queue.connections.get("sqs").cloned() else {
         return;
     };
