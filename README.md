@@ -12,7 +12,7 @@ Built and tested against `laravel-rust` 0.1.2 and 0.1.3. Rust 1.99 or newer.
 
 ```toml
 [dependencies]
-brewless-laravel = { version = "0.4.0", features = ["sqs"] }   # "sqs": see "Signed jobs"
+brewless-laravel = { version = "0.5.0", features = ["sqs"] }   # "sqs": see "Signed jobs"
 ```
 
 Two lines in the application. In `src/app.rs`, the provider:
@@ -116,7 +116,7 @@ worker has no `--tries`.
   "edge_secrets": 1,
   "now": "2026-12-01T21:17:40+00:00",
   "package": "brewless-laravel",
-  "package_version": "0.4.0",
+  "package_version": "0.5.0",
   "framework": "laravel-rust",
   "framework_version": "0.1.2"
 }
@@ -261,7 +261,7 @@ put on it, crons call the scheduler only at the moments of the schedule, and not
 the worker.
 
 ```toml
-brewless-laravel = { version = "0.4.0", features = ["sqs"] }
+brewless-laravel = { version = "0.5.0", features = ["sqs"] }
 ```
 
 The provider then puts a driver of its own (`brewless-sqs`) in the place of the framework's,
@@ -435,7 +435,7 @@ Read by the framework itself and set by Brewless: `QUEUE_CONNECTION`, `SQS_PREFI
 | `sqs` | off | Signed jobs on a queue at Scaleway Queues (`aws-sdk-sqs`, which the framework's own `sqs` feature already brings). |
 | `s3` | off | `files::make_public` (`aws-sdk-s3`, which the framework's own `s3` feature already brings). |
 
-Without mail: `brewless-laravel = { version = "0.4.0", default-features = false }`.
+Without mail: `brewless-laravel = { version = "0.5.0", default-features = false }`.
 
 ## How it differs from brewless/laravel
 

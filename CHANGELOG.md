@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-07
 
 The edge cache knows `edge.vary_query` and `edge.ignore_query` (BL-530).
 
