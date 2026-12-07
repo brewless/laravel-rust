@@ -17,21 +17,37 @@ const SAME_FOR_EVERY_GET: [&str; 3] = [
 ];
 
 /// The global middleware that marks public answers for the edge.
-#[derive(Debug, Clone, Copy)]
+///
+/// An answer to a request whose query string the edge does not keep apart is never kept
+/// ([`query_kept_apart`]): the edge would give it to everybody who asks for the address without
+/// the parameter it showed.
+#[derive(Debug, Clone)]
 pub struct CacheAtEdge {
     seconds: u64,
+    vary_query: Option<Vec<String>>,
+    ignore_query: Vec<String>,
 }
 
 impl CacheAtEdge {
-    pub(crate) const fn new(seconds: u64) -> Self {
-        Self { seconds }
+    pub(crate) const fn new(seconds: u64, vary_query: Option<Vec<String>>, ignore_query: Vec<String>) -> Self {
+        Self {
+            seconds,
+            vary_query,
+            ignore_query,
+        }
     }
 }
 
 impl Middleware for CacheAtEdge {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let read = self.seconds > 0 && (request.method() == Method::GET || request.method() == Method::HEAD);
-        let anonymous = read && anonymous(request.method(), request.path(), request.headers());
+        let anonymous = read
+            && anonymous(request.method(), request.path(), request.headers())
+            && query_kept_apart(
+                request.uri().query().unwrap_or(""),
+                self.vary_query.as_deref(),
+                &self.ignore_query,
+            );
         let mut response = next.run(request).await;
 
         if !read {
@@ -87,6 +103,53 @@ pub fn anonymous(method: &Method, path: &str, headers: &HeaderMap) -> bool {
         && !is_ops_path(path)
         && !headers.contains_key(header::COOKIE)
         && !headers.keys().any(|name| identifies(name.as_str()))
+}
+
+/// Whether the edge keeps the answer to this query string under an address of its own.
+///
+/// Not when it leaves a parameter of it out of the address it keeps a page under: one that `vary`
+/// does not name (when Brewless gave `edge.vary_query`), one given twice, or a query string that is
+/// one parameter of `ignore` (`edge.ignore_query`) alone, which the edge matches as `ref=*` or
+/// `utm_*` against the whole query string. The same rule as `brewless/laravel` 1.16.0.
+#[must_use]
+pub fn query_kept_apart(query: &str, vary: Option<&[String]>, ignore: &[String]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+
+    if !query.contains('&') {
+        let query = query.to_ascii_lowercase();
+        let ignored = ignore.iter().any(|parameter| {
+            let parameter = parameter.to_ascii_lowercase();
+            parameter.strip_suffix('*').map_or_else(
+                || query.starts_with(&format!("{parameter}=")),
+                |prefix| query.starts_with(prefix),
+            )
+        });
+
+        if ignored {
+            return false;
+        }
+    }
+
+    let Some(vary) = vary else {
+        return true;
+    };
+
+    let mut seen: Vec<&str> = Vec::new();
+
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+
+        // A name the edge leaves out, or one given twice, of which the edge and the application may read another value.
+        if !vary.iter().any(|kept| kept == name) || seen.contains(&name) {
+            return false;
+        }
+
+        seen.push(name);
+    }
+
+    true
 }
 
 /// Whether a request header says who is asking, or asks for another form of the same address.
@@ -160,6 +223,31 @@ mod tests {
             headers.append(*name, HeaderValue::from_static(value));
         }
         headers
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_a_query_string_the_edge_keeps_apart_is_kept() {
+        let vary = names(&["repository", "page"]);
+        let ignore = names(&["ref", "utm_*"]);
+
+        assert!(query_kept_apart("", Some(&vary), &ignore));
+        assert!(query_kept_apart("q=x", None, &[]));
+        assert!(query_kept_apart("repository=laravel&page=2", Some(&vary), &[]));
+        assert!(!query_kept_apart("q=x", Some(&vary), &[]));
+        assert!(!query_kept_apart("repository=laravel&q=x", Some(&vary), &[]));
+        assert!(!query_kept_apart("Page=2", Some(&vary), &[]));
+        assert!(!query_kept_apart("page=1&page=2", Some(&vary), &[]));
+        assert!(!query_kept_apart("page%5B%5D=1", Some(&vary), &[]));
+        assert!(!query_kept_apart("page=2", Some(&[]), &[]));
+        assert!(!query_kept_apart("ref=directory", None, &ignore));
+        assert!(!query_kept_apart("utm_source=mail", None, &ignore));
+        assert!(!query_kept_apart("REF=x", None, &ignore));
+        assert!(query_kept_apart("ref=directory&page=2", None, &ignore));
+        assert!(query_kept_apart("referrer=x", None, &ignore));
     }
 
     #[test]

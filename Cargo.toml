@@ -1,6 +1,6 @@
 [package]
 name = "brewless-laravel"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Runs a Laravel for Rust application on Brewless: release, schedule and queue routes, signed jobs so the worker sleeps, trust in the edge, edge caching and mail over SMTP."
