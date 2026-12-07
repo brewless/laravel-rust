@@ -60,6 +60,12 @@ pub struct BrewlessConfig {
     pub domains: Vec<String>,
     /// `BREWLESS_EDGE_CACHE` (3600): seconds the edge may keep a public page; 0 turns it off.
     pub edge_cache: u64,
+    /// `BREWLESS_EDGE_VARY_QUERY`, comma separated, `-` for none: the query parameters the edge
+    /// keeps a page under (`edge.vary_query`). `None` when Brewless gave none: every parameter counts.
+    pub edge_vary_query: Option<Vec<String>>,
+    /// `BREWLESS_EDGE_IGNORE_QUERY`, comma separated: the parameters the edge keeps an address
+    /// without when the query string is one of them alone (`edge.ignore_query`).
+    pub edge_ignore_query: Vec<String>,
     /// `BREWLESS_PREVIEW_DOMAINS` (`brewless.dev`), comma separated: a name under one of these
     /// is the test address Brewless gave the environment.
     pub preview_domains: Vec<String>,
@@ -99,6 +105,9 @@ impl BrewlessConfig {
                 .map_or(2, |hops| usize::try_from(php_int(&hops)).unwrap_or(0)),
             domains: domains(text("BREWLESS_DOMAINS").as_deref(), app_url),
             edge_cache: edge_cache_seconds(set_or_empty(env, "BREWLESS_EDGE_CACHE").as_deref()),
+            edge_vary_query: set_or_empty(env, "BREWLESS_EDGE_VARY_QUERY").map(|value| query_names(&value)),
+            edge_ignore_query: set_or_empty(env, "BREWLESS_EDGE_IGNORE_QUERY")
+                .map_or_else(Vec::new, |value| query_names(&value)),
             preview_domains: listed(
                 &env.get::<String>("BREWLESS_PREVIEW_DOMAINS")
                     .unwrap_or_else(|| PREVIEW_DOMAIN.to_owned()),
@@ -159,6 +168,8 @@ impl fmt::Debug for BrewlessConfig {
             .field("edge_hops", &self.edge_hops)
             .field("domains", &self.domains)
             .field("edge_cache", &self.edge_cache)
+            .field("edge_vary_query", &self.edge_vary_query)
+            .field("edge_ignore_query", &self.edge_ignore_query)
             .field("preview_domains", &self.preview_domains)
             .field("require_edge", &self.require_edge)
             .field("queues", &self.queues)
@@ -197,6 +208,20 @@ pub fn listed(names: &str) -> Vec<String> {
         .split(',')
         .map(|domain| domain.trim().trim_matches('.').to_ascii_lowercase())
         .filter(|domain| !domain.is_empty())
+        .collect()
+}
+
+/// A list of query parameters as Brewless gives it: comma separated, case kept, `-` for none.
+#[must_use]
+pub fn query_names(value: &str) -> Vec<String> {
+    if value.trim() == "-" {
+        return Vec::new();
+    }
+
+    value
+        .split(',')
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
         .collect()
 }
 

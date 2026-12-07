@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+The edge cache knows `edge.vary_query` and `edge.ignore_query` (BL-530).
+
+### Fixed
+
+- Brewless gives the container `BREWLESS_EDGE_VARY_QUERY` and `BREWLESS_EDGE_IGNORE_QUERY`, and
+  `CacheAtEdge` no longer marks public an answer to a request whose query string the edge does not
+  keep apart: a parameter `vary_query` does not name, one given twice, or a query string that is
+  one parameter of `ignore_query` alone. Before, a page that showed such a parameter (a search
+  term, a message) was kept under the address without it and given to every visitor of that
+  address. The same rule as `brewless/laravel` 1.16.0.
+
 ## 0.4.0 - 2026-12-02
 
 A signed job is bound to its environment (BL-418).

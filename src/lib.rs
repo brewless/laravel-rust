@@ -114,7 +114,11 @@ impl ServiceProvider for BrewlessServiceProvider {
 
         // Prepended in reverse: the edge first, then the test address, the ops routes, the edge
         // alone when that was asked for, the edge cache.
-        middleware.prepend(CacheAtEdge::new(config.edge_cache));
+        middleware.prepend(CacheAtEdge::new(
+            config.edge_cache,
+            config.edge_vary_query.clone(),
+            config.edge_ignore_query.clone(),
+        ));
         if config.requires_edge() {
             middleware.prepend(RequireEdge);
         }
