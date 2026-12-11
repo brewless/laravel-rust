@@ -6,13 +6,13 @@ It is the Rust counterpart of the PHP package `brewless/laravel`. It answers the
 Brewless calls (release, command, schedule, queue, status), believes the edge in front of the
 application and nobody else, lets the edge keep public pages, and sends mail over SMTP.
 
-Built and tested against `laravel-rust` 0.1.2 and 0.1.3. Rust 1.99 or newer.
+Built and tested against `laravel-rust` 0.1.2, 0.1.3 and 0.3.0. Rust 1.99 or newer.
 
 ## Installing it
 
 ```toml
 [dependencies]
-brewless-laravel = { version = "0.5.0", features = ["sqs"] }   # "sqs": see "Signed jobs"
+brewless-laravel = { version = "0.5.1", features = ["sqs"] }   # "sqs": see "Signed jobs"
 ```
 
 Two lines in the application. In `src/app.rs`, the provider:
@@ -116,9 +116,9 @@ worker has no `--tries`.
   "edge_secrets": 1,
   "now": "2026-12-01T21:17:40+00:00",
   "package": "brewless-laravel",
-  "package_version": "0.5.0",
+  "package_version": "0.5.1",
   "framework": "laravel-rust",
-  "framework_version": "0.1.2"
+  "framework_version": "0.3.0"
 }
 ```
 
@@ -261,7 +261,7 @@ put on it, crons call the scheduler only at the moments of the schedule, and not
 the worker.
 
 ```toml
-brewless-laravel = { version = "0.5.0", features = ["sqs"] }
+brewless-laravel = { version = "0.5.1", features = ["sqs"] }
 ```
 
 The provider then puts a driver of its own (`brewless-sqs`) in the place of the framework's,
@@ -435,7 +435,7 @@ Read by the framework itself and set by Brewless: `QUEUE_CONNECTION`, `SQS_PREFI
 | `sqs` | off | Signed jobs on a queue at Scaleway Queues (`aws-sdk-sqs`, which the framework's own `sqs` feature already brings). |
 | `s3` | off | `files::make_public` (`aws-sdk-s3`, which the framework's own `s3` feature already brings). |
 
-Without mail: `brewless-laravel = { version = "0.5.0", default-features = false }`.
+Without mail: `brewless-laravel = { version = "0.5.1", default-features = false }`.
 
 ## How it differs from brewless/laravel
 
@@ -464,7 +464,7 @@ sending crawlers away from the container's address, `security.txt`, the Redis ce
 cache at Scaleway, persistent database connections, tinker, WebMCP, counting failed attempts on
 the ops secret, a session only when needed, and the checks on a page that asked who is signed in.
 
-Limits of the framework (`laravel-rust` 0.1.2 and 0.1.3) that shape this package:
+Limits of the framework (`laravel-rust` 0.1.2 to 0.3.0) that shape this package:
 
 - **No hook before the kernel reads the forwarded headers.** That is why `run` sends a request
   through the application a second time. The hook that would make it unnecessary is described
