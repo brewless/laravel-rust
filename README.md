@@ -485,3 +485,9 @@ docker run --rm -v "$PWD/..":/work -w /work/brewless-laravel-rust rustdev:proef 
 docker run --rm -v "$PWD/..":/work -w /work/brewless-laravel-rust rustdev:proef \
     sh -c 'rustup component add clippy && cargo clippy --all-targets -- -D warnings'
 ```
+
+### Releasing
+
+Set the version in `Cargo.toml` and give it a heading in `CHANGELOG.md`, merge to `main`, then push the
+tag `vX.Y.Z`. The `Release` workflow checks that the tag, `Cargo.toml` and the changelog agree, runs the
+tests and publishes the crate to crates.io with the repository secret `CARGO_REGISTRY_TOKEN`.
