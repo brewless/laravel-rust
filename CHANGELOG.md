@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1 - 2026-12-11
+
+Runs on `laravel-rust` 0.3.0 (BL-550).
+
+### Changed
+
+- The crate accepts `laravel-rust` from 0.1.2 up to and including 0.3.x. Before, it asked for
+  0.1, so an application on `laravel-rust` 0.2 or 0.3 built two copies of the framework and the
+  service provider did not fit. Nothing in the crate had to change for 0.3.0: the database
+  layer that replaced `sqlx` and the new CSRF answer are the application's concern, and the
+  limits under "What it does not do" are still those of 0.1.
+
 ## 0.5.0 - 2026-12-07
 
 The edge cache knows `edge.vary_query` and `edge.ignore_query` (BL-530).

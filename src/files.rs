@@ -4,7 +4,7 @@
 //! to the application as `AWS_URL`, so `Disk::url()` names it. The edge asks the bucket without
 //! a key: only a file stored as public is served there, every other file answers `403`.
 //!
-//! The framework's `s3` disk sends no ACL with what it writes (`laravel-rust` 0.1.2 and 0.1.3:
+//! The framework's `s3` disk sends no ACL with what it writes (`laravel-rust` 0.1.2 to 0.3.0:
 //! "the bucket's policy decides who may download its files"), so every file it writes is
 //! private, where Laravel for PHP has `Storage::put($path, $contents, 'public')`. Until the
 //! framework has such an option, a file is made public after it was written:
