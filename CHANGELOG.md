@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.2 - 2026-12-16
+
+### Fixed
+
+- A private web container's pages are kept at the edge again (BL-582). With `edge.private_origin`
+  the edge sends Scaleway's token in `X-Auth-Token` on every request, Scaleway passes it on, and
+  `cache::identifies` read it as a header that names the caller, so no page was kept. The edge
+  now names the header that carries its token in `X-Brewless-Origin-Token`, and `TrustEdge` takes
+  both off a request that carries the edge secret (`edge::drop_origin_token`). Without the secret
+  only the naming header goes; it can never name `cdn-host`, `host`, `cookie`, an `x-forwarded-*`
+  or an `x-brewless-*` header. The token no longer reaches the application or its logs.
+
 ## 0.5.1 - 2026-12-11
 
 Runs on `laravel-rust` 0.3.0 (BL-550).

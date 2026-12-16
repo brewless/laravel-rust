@@ -121,7 +121,9 @@ impl Envelope {
         Some(Self {
             payload: message.get(PAYLOAD)?.as_str()?.to_owned(),
             queue: message.get(QUEUE).and_then(Value::as_str).map(str::to_owned),
-            attempts: number(ATTEMPTS).and_then(|attempts| u32::try_from(attempts).ok()).unwrap_or(0),
+            attempts: number(ATTEMPTS)
+                .and_then(|attempts| u32::try_from(attempts).ok())
+                .unwrap_or(0),
             signed_at: number(SIGNED_AT),
             available_at: number(AVAILABLE_AT).unwrap_or(0),
             signature: message.get(KEY).and_then(Value::as_str).map(str::to_owned),
@@ -211,7 +213,8 @@ impl Envelope {
     pub fn id(&self) -> Option<String> {
         let job: Value = serde_json::from_str(&self.payload).ok()?;
 
-        job.get("id").map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
+        job.get("id")
+            .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
     }
 }
 
@@ -268,7 +271,11 @@ pub fn keys(current: Option<&str>, previous: &[String], environment: Option<&str
     };
 
     std::iter::once(current)
-        .chain(previous.iter().filter_map(|key| SigningKey::derive_for(key, environment)))
+        .chain(
+            previous
+                .iter()
+                .filter_map(|key| SigningKey::derive_for(key, environment)),
+        )
         .collect()
 }
 
@@ -279,7 +286,11 @@ pub fn keys(current: Option<&str>, previous: &[String], environment: Option<&str
 pub fn keys_of(config: &laravel::config::Config) -> Vec<SigningKey> {
     let environment = crate::config::BrewlessConfig::of(config).environment;
 
-    keys(config.app.key.as_deref(), &config.app.previous_keys, environment.as_deref())
+    keys(
+        config.app.key.as_deref(),
+        &config.app.previous_keys,
+        environment.as_deref(),
+    )
 }
 
 /// HMAC-SHA256 as lowercase hex.
@@ -344,7 +355,11 @@ mod tests {
             let environment = text(item, "environment");
             let key = SigningKey::derive_for(&text(item, "application_key"), Some(environment.as_str())).unwrap();
             let queue = text(item, "queue");
-            let mut envelope = Envelope::new(text(item, "payload"), &queue, u32::try_from(item["attempts"].as_u64().unwrap()).unwrap());
+            let mut envelope = Envelope::new(
+                text(item, "payload"),
+                &queue,
+                u32::try_from(item["attempts"].as_u64().unwrap()).unwrap(),
+            );
             if queue.is_empty() {
                 envelope.queue = None;
             }
@@ -383,7 +398,10 @@ mod tests {
         let mut again = String::from("{\n");
         for (index, (name, value)) in message.iter().rev().enumerate() {
             let value = value.to_string().replace('/', "\\/").replace('é', "\\u00e9");
-            again.push_str(&format!("{}  \"{name}\" : {value}", if index == 0 { "" } else { ",\n" }));
+            again.push_str(&format!(
+                "{}  \"{name}\" : {value}",
+                if index == 0 { "" } else { ",\n" }
+            ));
         }
         again.push_str("\n}");
 
@@ -394,13 +412,34 @@ mod tests {
     #[test]
     fn anything_changed_breaks_the_signature() {
         let tampered = [
-            Envelope { payload: job().replace("Send", "Wipe"), ..signed() },
-            Envelope { queue: Some("high".to_owned()), ..signed() },
-            Envelope { attempts: 1, ..signed() },
-            Envelope { signed_at: Some(1_764_630_001), ..signed() },
-            Envelope { available_at: 1, ..signed() },
-            Envelope { signature: Some("0".repeat(64)), ..signed() },
-            Envelope { signature: None, ..signed() },
+            Envelope {
+                payload: job().replace("Send", "Wipe"),
+                ..signed()
+            },
+            Envelope {
+                queue: Some("high".to_owned()),
+                ..signed()
+            },
+            Envelope {
+                attempts: 1,
+                ..signed()
+            },
+            Envelope {
+                signed_at: Some(1_764_630_001),
+                ..signed()
+            },
+            Envelope {
+                available_at: 1,
+                ..signed()
+            },
+            Envelope {
+                signature: Some("0".repeat(64)),
+                ..signed()
+            },
+            Envelope {
+                signature: None,
+                ..signed()
+            },
         ];
 
         for envelope in tampered {
@@ -435,7 +474,10 @@ mod tests {
     fn without_an_environment_the_key_is_the_application_keys_alone() {
         assert_eq!(SigningKey::derive_for("new", None), SigningKey::derive("new"));
         assert_eq!(SigningKey::derive_for("new", Some(" ")), SigningKey::derive("new"));
-        assert_eq!(SigningKey::derive_for("new", Some(" env ")), SigningKey::derive_for("new", Some("env")));
+        assert_eq!(
+            SigningKey::derive_for("new", Some(" env ")),
+            SigningKey::derive_for("new", Some("env"))
+        );
         assert_ne!(SigningKey::derive_for("new", Some("env")), SigningKey::derive("new"));
         assert_eq!(SigningKey::derive_for("", Some("env")), None);
     }
@@ -468,7 +510,13 @@ mod tests {
         assert!(!envelope.is_fresh(1_764_633_601, 3600));
         assert!(envelope.is_fresh(1_764_629_940, 3600));
         assert!(!envelope.is_fresh(1_764_629_939, 3600));
-        assert!(!Envelope { signed_at: None, ..envelope }.is_fresh(1_764_630_000, 3600));
+        assert!(
+            !Envelope {
+                signed_at: None,
+                ..envelope
+            }
+            .is_fresh(1_764_630_000, 3600)
+        );
     }
 
     #[test]
@@ -487,7 +535,9 @@ mod tests {
 
     #[test]
     fn a_message_of_the_frameworks_own_driver_is_a_job_without_a_signature() {
-        let left = Envelope::read(br#"{"payload":"{\"id\":\"1\",\"job\":\"app::jobs::Send\"}","available_at":1764630900}"#).unwrap();
+        let left =
+            Envelope::read(br#"{"payload":"{\"id\":\"1\",\"job\":\"app::jobs::Send\"}","available_at":1764630900}"#)
+                .unwrap();
 
         assert_eq!(left.signature, None);
         assert_eq!(left.queue, None);

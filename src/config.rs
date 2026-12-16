@@ -10,6 +10,9 @@ pub const OPS_SECRET_HEADER: &str = "x-brewless-ops";
 pub const EDGE_SECRET_HEADER: &str = "x-brewless-edge";
 /// The header the edge carries the visitor's hostname in.
 pub const EDGE_HOST_HEADER: &str = "cdn-host";
+/// Names the header in which the edge sends the token of a private web container
+/// (`edge.private_origin`, `X-Auth-Token` at Scaleway).
+pub const ORIGIN_TOKEN_HEADER: &str = "x-brewless-origin-token";
 
 /// Seconds an ops request may take: the framework's own limit is 30 seconds per route.
 pub const OPS_TIME_LIMIT: u64 = 900;

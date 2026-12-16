@@ -203,7 +203,11 @@ pub async fn run_with(command: &str, variables: &[(&str, &std::ffi::OsStr)]) -> 
     line.extend(arguments.into_iter().map(Into::into));
 
     let result = Process::new(line)
-        .envs(variables.iter().map(|(name, value)| (std::ffi::OsString::from(name), value.to_os_string())))
+        .envs(
+            variables
+                .iter()
+                .map(|(name, value)| (std::ffi::OsString::from(name), value.to_os_string())),
+        )
         .timeout(i64::try_from(OPS_TIME_LIMIT).unwrap_or(900).seconds())
         .quietly()
         .on_output(move |output| {
