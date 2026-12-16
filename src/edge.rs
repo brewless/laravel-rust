@@ -38,7 +38,7 @@ use laravel::axum::extract::ConnectInfo;
 use laravel::http::{HeaderValue, Method, Middleware, Next, Request, Response, header};
 use tower_service::Service;
 
-use crate::config::{BrewlessConfig, EDGE_HOST_HEADER, EDGE_SECRET_HEADER, without_port};
+use crate::config::{BrewlessConfig, EDGE_HOST_HEADER, EDGE_SECRET_HEADER, ORIGIN_TOKEN_HEADER, without_port};
 use crate::ops::FromOps;
 use crate::secret;
 
@@ -235,9 +235,40 @@ impl TrustEdge {
         let hops = if from_edge { config.edge_hops.max(1) } else { 1 };
         keep_only(request, visitor_address(&forwarded_for, hops));
 
+        drop_origin_token(request.headers_mut(), from_edge);
+
         // The secret has done its job; nothing further down needs to see it.
         request.headers_mut().remove(EDGE_SECRET_HEADER);
     }
+}
+
+/// Take the token of a private web container off a request from the edge, and the header that
+/// names it off every request. The edge adds the token to every request (`edge.private_origin`)
+/// and Scaleway passes it on, so as a header that names a caller it kept every page off the edge
+/// (BL-582). The edge writes it over whatever a visitor sent in that header, so nothing of the
+/// visitor's is lost. Only with the edge secret, and never a header the package needs further down.
+pub fn drop_origin_token(headers: &mut laravel::axum::http::HeaderMap, from_edge: bool) {
+    let named = headers
+        .remove(ORIGIN_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok().map(str::to_ascii_lowercase));
+
+    if let Some(named) = named.filter(|name| from_edge && is_token_header(name)) {
+        headers.remove(named.as_str());
+    }
+}
+
+/// A header the edge may name as the one that carries its token: a name, and none the package
+/// needs further down.
+fn is_token_header(name: &str) -> bool {
+    let mut characters = name.chars();
+
+    !name.is_empty()
+        && name.len() <= 64
+        && !matches!(name, "cookie" | "host" | EDGE_HOST_HEADER)
+        && !name.starts_with("x-forwarded-")
+        && !name.starts_with("x-brewless-")
+        && characters.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|rest| rest.is_ascii_alphanumeric() || rest == '-')
 }
 
 /// The path the provider and Brewless ask on whether the container is up.
@@ -442,6 +473,48 @@ mod tests {
 
     fn address(text: &str) -> Option<IpAddr> {
         Some(text.parse().unwrap())
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> laravel::axum::http::HeaderMap {
+        let mut map = laravel::axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn the_edge_token_of_a_private_origin_goes_no_further() {
+        let mut map = headers(&[
+            (ORIGIN_TOKEN_HEADER, "X-Auth-Token"),
+            ("x-auth-token", "scaleway-secret-key"),
+        ]);
+        drop_origin_token(&mut map, true);
+
+        assert!(map.get("x-auth-token").is_none());
+        assert!(map.get(ORIGIN_TOKEN_HEADER).is_none());
+        assert!(!map.keys().any(|name| crate::cache::identifies(name.as_str())));
+    }
+
+    #[test]
+    fn only_the_edge_names_its_token_header() {
+        for (from_edge, named, visitor_kept) in [
+            (false, "X-Auth-Token", true),
+            (true, "cdn-host", true),
+            (true, "x-forwarded-for", true),
+        ] {
+            let mut map = headers(&[
+                ("x-auth-token", "a visitor's own"),
+                ("cdn-host", "shop.example"),
+                ("x-forwarded-for", "203.0.113.7"),
+            ]);
+            map.insert(ORIGIN_TOKEN_HEADER, HeaderValue::from_static(named));
+            drop_origin_token(&mut map, from_edge);
+
+            assert!(map.get(ORIGIN_TOKEN_HEADER).is_none());
+            assert!(map.get("cdn-host").is_some() && map.get("x-forwarded-for").is_some());
+            assert_eq!(map.get("x-auth-token").is_some(), visitor_kept);
+        }
     }
 
     #[test]

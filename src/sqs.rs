@@ -131,13 +131,27 @@ impl Queue {
             .await;
 
         // A receipt the queue no longer knows: the reservation lapsed and the job is another worker's.
-        Ok(if hidden.is_ok() { Reservation::Held } else { Reservation::Lost })
+        Ok(if hidden.is_ok() {
+            Reservation::Held
+        } else {
+            Reservation::Lost
+        })
     }
 
     async fn delete(&self, url: &str, receipt: &str) -> laravel::Result<Reservation> {
-        let deleted = self.client.delete_message().queue_url(url).receipt_handle(receipt).send().await;
+        let deleted = self
+            .client
+            .delete_message()
+            .queue_url(url)
+            .receipt_handle(receipt)
+            .send()
+            .await;
 
-        Ok(if deleted.is_ok() { Reservation::Held } else { Reservation::Lost })
+        Ok(if deleted.is_ok() {
+            Reservation::Held
+        } else {
+            Reservation::Lost
+        })
     }
 
     /// The next job of a queue that may run now; a job that arrived before its long delay was
@@ -189,7 +203,11 @@ impl Queue {
                 queue: queue.to_owned(),
                 attempts: envelope.attempts.saturating_add(times.max(1)),
                 envelope,
-                from: From::Queue { sqs: Arc::clone(self), url, receipt },
+                from: From::Queue {
+                    sqs: Arc::clone(self),
+                    url,
+                    receipt,
+                },
             }));
         }
     }
@@ -234,8 +252,10 @@ impl SignedSqs {
         let file = std::env::var_os(DELIVERY).map(PathBuf::from);
         let delivery = match &file {
             Some(file) => {
-                let body = std::fs::read(file).map_err(|error| problem(format!("the delivered job cannot be read: {error}")))?;
-                let envelope = Envelope::read(&body).ok_or_else(|| problem("the delivered message is not a job".to_owned()))?;
+                let body = std::fs::read(file)
+                    .map_err(|error| problem(format!("the delivered job cannot be read: {error}")))?;
+                let envelope =
+                    Envelope::read(&body).ok_or_else(|| problem("the delivered message is not a job".to_owned()))?;
 
                 // Checked where it arrived, and once more here: this process runs whatever it is handed.
                 if !envelope.holds(&settings.keys) {
@@ -300,7 +320,10 @@ impl Driver for SignedSqs {
                 queue,
                 attempts: envelope.attempts.saturating_add(1),
                 envelope,
-                from: From::Delivery { sqs: Arc::clone(&self.queue), state: self.state.clone() },
+                from: From::Delivery {
+                    sqs: Arc::clone(&self.queue),
+                    state: self.state.clone(),
+                },
             }));
         }
 
@@ -331,7 +354,11 @@ impl Driver for SignedSqs {
 
 enum From {
     /// Read from the queue by this worker: the message is still there, hidden for a while.
-    Queue { sqs: Arc<Queue>, url: String, receipt: String },
+    Queue {
+        sqs: Arc<Queue>,
+        url: String,
+        receipt: String,
+    },
     /// Delivered by the provider's trigger: the provider takes the message off once we answer.
     Delivery { sqs: Arc<Queue>, state: Option<PathBuf> },
 }
@@ -460,6 +487,9 @@ mod tests {
 
     #[test]
     fn the_state_stands_next_to_the_message() {
-        assert_eq!(state_file(PathBuf::from("/tmp/job-1")), PathBuf::from("/tmp/job-1.state"));
+        assert_eq!(
+            state_file(PathBuf::from("/tmp/job-1")),
+            PathBuf::from("/tmp/job-1.state")
+        );
     }
 }

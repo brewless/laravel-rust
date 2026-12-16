@@ -88,14 +88,19 @@ async fn claim(signature: &str) -> Option<Claim> {
 
     match laravel::cache::add(&key, "busy", running).await {
         Ok(true) => Some(Claim::Run),
-        Ok(false) => Some(claimed(false, laravel::cache::get::<String>(&key).await.ok().flatten().as_deref())),
+        Ok(false) => Some(claimed(
+            false,
+            laravel::cache::get::<String>(&key).await.ok().flatten().as_deref(),
+        )),
         Err(_) => None,
     }
 }
 
 /// Mark a delivery as handled, whatever became of its job.
 async fn finish(signature: &str) {
-    let kept = i64::try_from(signature::max_age() + signature::CLOCK_SKEW + 60).unwrap_or(3720).seconds();
+    let kept = i64::try_from(signature::max_age() + signature::CLOCK_SKEW + 60)
+        .unwrap_or(3720)
+        .seconds();
 
     // When this fails its moment still runs out.
     let _ = laravel::cache::put(&signature::delivery_key(signature), "done", kept).await;
@@ -210,7 +215,13 @@ async fn run(body: &[u8], envelope: &Envelope) -> Result<String, Failed> {
 
     Ok(became.map_or_else(
         // The worker never said: it ended before it took the job.
-        || if exit_code == 0 { "done".to_owned() } else { "not run".to_owned() },
+        || {
+            if exit_code == 0 {
+                "done".to_owned()
+            } else {
+                "not run".to_owned()
+            }
+        },
         |state| state.trim().to_owned(),
     ))
 }
@@ -230,7 +241,11 @@ fn state_file(delivery: &std::path::Path) -> PathBuf {
 fn directory() -> PathBuf {
     let storage = laravel::config().app.storage_path("framework");
 
-    if storage.is_dir() { storage } else { std::env::temp_dir() }
+    if storage.is_dir() {
+        storage
+    } else {
+        std::env::temp_dir()
+    }
 }
 
 /// A queue's name as it may stand on a command line: letters, digits, `-`, `_` and `.`.
@@ -261,9 +276,15 @@ mod tests {
 
     #[test]
     fn a_tampered_job_is_dropped() {
-        let tampered = Envelope { payload: r#"{"id":"1","job":"app::jobs::Wipe"}"#.to_owned(), ..signed(1000) };
+        let tampered = Envelope {
+            payload: r#"{"id":"1","job":"app::jobs::Wipe"}"#.to_owned(),
+            ..signed(1000)
+        };
 
-        assert_eq!(judge(&tampered, &[key()], 1010, 3600), Verdict::Drop("its signature does not hold"));
+        assert_eq!(
+            judge(&tampered, &[key()], 1010, 3600),
+            Verdict::Drop("its signature does not hold")
+        );
         assert_eq!(
             judge(&signed(1000), &[SigningKey::derive("another").unwrap()], 1010, 3600),
             Verdict::Drop("its signature does not hold")
@@ -274,13 +295,22 @@ mod tests {
     fn a_job_of_a_release_that_did_not_sign_is_dropped_here() {
         let left = Envelope::read(br#"{"payload":"{\"id\":\"1\",\"job\":\"app::jobs::Send\"}"}"#).unwrap();
 
-        assert_eq!(judge(&left, &[key()], 1010, 3600), Verdict::Drop("it carries no signature"));
+        assert_eq!(
+            judge(&left, &[key()], 1010, 3600),
+            Verdict::Drop("it carries no signature")
+        );
     }
 
     #[test]
     fn a_job_someone_kept_is_dropped() {
-        assert_eq!(judge(&signed(1000), &[key()], 4601, 3600), Verdict::Drop("it was signed too long ago"));
-        assert_eq!(judge(&signed(1000), &[key()], 900, 3600), Verdict::Drop("it was signed too long ago"));
+        assert_eq!(
+            judge(&signed(1000), &[key()], 4601, 3600),
+            Verdict::Drop("it was signed too long ago")
+        );
+        assert_eq!(
+            judge(&signed(1000), &[key()], 900, 3600),
+            Verdict::Drop("it was signed too long ago")
+        );
     }
 
     #[test]

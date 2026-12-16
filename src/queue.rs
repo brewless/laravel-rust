@@ -235,7 +235,10 @@ mod tests {
         assert!(!can_count(&ConnectionConfig::Sqs(at_scaleway)));
         assert!(can_count(&ConnectionConfig::Sqs(at_aws)));
         assert!(can_count(&ConnectionConfig::Sqs(local)));
-        assert_eq!(host_of("https://SQS.mnq.nl-ams.scaleway.com:443/project-1"), "sqs.mnq.nl-ams.scaleway.com");
+        assert_eq!(
+            host_of("https://SQS.mnq.nl-ams.scaleway.com:443/project-1"),
+            "sqs.mnq.nl-ams.scaleway.com"
+        );
     }
 
     #[test]
