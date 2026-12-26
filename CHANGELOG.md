@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.3 - 2026-12-26
+
+### Security
+
+- `lettre` is at least 0.11.26 and `serde_json` at least 1.0.157. The versions before have known
+  holes, among them line breaks that inject a header or an SMTP command, and a stack overflow while
+  parsing JSON from outside. Run `cargo update` in your application to take them (BL-614).
+
 ## 0.5.2 - 2026-12-16
 
 ### Fixed

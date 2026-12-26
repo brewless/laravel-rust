@@ -1,6 +1,6 @@
 [package]
 name = "brewless-laravel"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.99"
 description = "Runs a Laravel for Rust application on Brewless: release, schedule and queue routes, signed jobs so the worker sleeps, trust in the edge, edge caching and mail over SMTP."
@@ -26,7 +26,7 @@ sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:aws-smithy-http-client", "larav
 
 [dependencies]
 laravel-rust = { version = ">=0.1.2, <0.4", default-features = false }
-lettre = { version = "0.11", optional = true, default-features = false, features = [
+lettre = { version = "0.11.26", optional = true, default-features = false, features = [
     "smtp-transport",
     "pool",
     "hostname",
@@ -39,7 +39,7 @@ aws-sdk-s3 = { version = "1", optional = true, default-features = false, feature
 aws-sdk-sqs = { version = "1.115", optional = true, default-features = false, features = ["rt-tokio"] }
 aws-smithy-http-client = { version = "1.5", optional = true, default-features = false, features = ["rustls-ring"] }
 hmac = "0.13"
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.11"
 tracing = "0.1"
 tower-service = "0.3"
